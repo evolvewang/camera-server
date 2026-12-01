@@ -1,1 +1,1 @@
-"""Automated tests for Camera Server."""
+"""相机服务的单项手动联调脚本。"""

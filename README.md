@@ -13,7 +13,7 @@
    python zmq_server.py
    ```
 
-3. 打开第二个相同环境的终端，在仓库根目录运行 `python check_camera_service.py`。脚本先打印设备号及状态，再对唯一就绪设备逐项测试。多台就绪时，在脚本末尾填写 `device_sn`。远程连接时将 `host` 改为相机主机的局域网地址。
+3. 打开第二个相同环境的终端，在仓库根目录运行 `python tests/check_list_devices.py` 查看设备号与状态。若目标设备已就绪并启用双流，再运行 `python tests/check_rgbd_capture.py` 拍一组彩色和深度图。
 4. 服务端按 `Ctrl+C` 停止采集并释放设备及端口。
 
 ## 服务端配置
@@ -74,15 +74,30 @@ with CameraClient("127.0.0.1") as client:
             break
 ```
 
-| 默认 TCP 端口 | 用途 | 客户端入口 |
+## 四个入口分别做什么
+
+日常开发只需在相机主机运行一个 `zmq_server.py`，在业务程序中导入一个 `CameraClient`。预览窗口和旧系统联调各有独立工具。
+
+| 文件 | 运行位置与默认 TCP 端口 | 职责 |
 | --- | --- | --- |
-| 5560 · 控制 RPC v1 | 查询、单拍、同组拍照。由 `zmq.control_endpoint` 指定。 | `camera_client.py` 提供 `CameraClient` 和快速联调示例。|
-| 5558 · 视频 PUB v2 | 按 SN 订阅，接收交错的独立帧。由 `zmq.publisher_endpoint` 指定。 | `zmq_client.py` 可预览；`aruco_detect.py` 可识别彩色图中的 ArUco 中心点。|
-| 5559 · 兼容快照 v1 | 按路取最近缓存。由 `zmq.snapshot_endpoint` 指定。 | `zmq_snapshot_client.py` 可预览或保存图像，保存的深度 PNG 保留原始 16 位数值。|
+| [zmq_server.py](zmq_server.py) | 相机主机监听 5560、5558、5559 | 读取配置，启动设备发现、采集和三个网络端点；退出时释放设备。|
+| [camera_client.py](camera_client.py) | 业务程序连 5560，订阅时再连 5558 | 统一 Python API。查设备和状态、单拍、RGB-D 同组拍照、按流订阅；视频端口通过控制接口查询。|
+| [zmq_client.py](zmq_client.py) | 预览端直连 5558 | 与 `CameraClient.subscribe()` 都接收视频。此工具只需 PUB 地址和 SN，可调接收队列并打开 OpenCV 预览。|
+| [zmq_snapshot_client.py](zmq_snapshot_client.py) | 旧客户端直连 5559 | 与 `CameraClient.capture()` 都能拍照。旧协议按路读最近缓存，支持预览和保存；需要 RGB-D 同组保证时使用 `CameraClient.capture()`。|
 
-## 如何测试
+## 如何逐项测试
 
-- **现场逐项测试**用 `python check_camera_service.py`。打开文件末尾的 `if __name__ == "__main__":`，按编号修改主机、SN、取帧方式、时差阈值、订阅帧数或超时。独立的 `test_*` 函数也可单独调用。[根目录测试脚本](check_camera_service.py)
-- **观察结果**时，先确认目标 SN 为 `ready`，再看单拍显示的 `shape`、`dtype` 和深度比例，以及双拍显示的帧组号、设备时差和对齐目标。订阅按启用的每一路计数。纯彩色或纯深度配置仅执行适用的取图项。
-- **无硬件回归**运行 `python -m unittest discover -s tests -v`。测试使用模拟相机和本机 ZeroMQ，覆盖配置、日志、取帧、配对、订阅、兼容快照、超时和重连。
-- **查故障**时，服务连不上先核对主机和控制端口。设备显示 `discovered` 时核对 YAML 中的 SN；显示 `offline` 或 `error` 时用 `get_status(sn)["last_error"]` 查看具体原因。双流请求等不到符合条件的新组时会返回 `CAPTURE_TIMEOUT`。
+先启动服务，再从仓库根目录运行需要的脚本。每个文件都有自己的测试函数，连接参数和调用都在末尾的 `if __name__ == "__main__":`。修改 `host` 可连接其他主机；`device_sn` 留空时选择唯一就绪设备。多台就绪或要查询某台离线设备时，填写其物理 SN。
+
+| 功能 | 命令 | 看什么 |
+| --- | --- | --- |
+| 设备号 | `python tests/check_list_devices.py` | 设备清单、SN、状态和驱动枚举异常 |
+| 基础信息 | `python tests/check_device_info.py` | 型号、已启用的流、实际 Profile、配对能力 |
+| 运行状态 | `python tests/check_device_status.py` | 连接代次、帧龄、最近错误 |
+| 彩色单拍 | `python tests/check_color_capture.py` | 帧号、BGR 三通道、`uint8` |
+| 深度单拍 | `python tests/check_depth_capture.py` | 原始 `uint16` 和毫米换算比例 |
+| RGB-D 同组拍照 | `python tests/check_rgbd_capture.py` | 帧组号、设备时差和对齐目标；可设置 `max_skew_ms` |
+| 实时订阅 | `python tests/check_subscription.py` | 指定时限内每路收到的帧数 |
+| 旧版快照 | `python tests/check_legacy_snapshot.py` | 5559 返回的各路缓存帧；同时填入 SN 和流名可单独测试此端口 |
+
+取图脚本要求目标设备已启用对应流。设备显示 `discovered` 时核对配置中的 SN；显示 `offline` 或 `error` 时用状态脚本查看 `last_error`。
