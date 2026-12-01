@@ -11,6 +11,8 @@ services:
 
     ports:
       - "5558:5558"
+      - "5559:5559"
+      - "5560:5560"
 
     privileged: true
 

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import pyorbbecsdk as ob
 
+from camera.models import RawFrame, Sample
 from core.logger import get_logger
 
 
@@ -37,7 +38,7 @@ class OrbbecCamera:
     Depth in millimetres is raw_value * depth_scale.
     """
 
-    def __init__(self, device_sn: str, stream_config: dict):
+    def __init__(self, device_sn: str, stream_config: dict, context=None):
         self.device_sn = device_sn
         self.stream_config = stream_config
         stream_type = stream_config["type"]
@@ -53,11 +54,12 @@ class OrbbecCamera:
         if self.align_mode != "DISABLE" and stream_type != "depth_and_color":
             raise ValueError("D2C 对齐要求同时开启 color 和 depth")
 
-        self.context = None
+        self.context = context
         self.device = None
         self.pipeline = None
         self.config = None
         self._align_filter = None
+        self.active_profiles = {}
         self._running = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._pipeline_started = False
@@ -70,7 +72,8 @@ class OrbbecCamera:
         self._init_camera()
 
     def _init_camera(self) -> None:
-        self.context = ob.Context()
+        if self.context is None:
+            self.context = ob.Context()
         devices = self.context.query_devices()
         available_sn = [
             devices.get_device_serial_number_by_index(index)
@@ -94,6 +97,7 @@ class OrbbecCamera:
         if "color" in self.stream_types:
             color_profile = self._select_profile("color")
             self.config.enable_stream(color_profile)
+            self.active_profiles["color"] = self._describe_profile(color_profile)
             self._configure_color()
         if "depth" in self.stream_types:
             depth_profile = (
@@ -102,6 +106,7 @@ class OrbbecCamera:
                 else self._select_profile("depth")
             )
             self.config.enable_stream(depth_profile)
+            self.active_profiles["depth"] = self._describe_profile(depth_profile)
             self._configure_depth()
         if self.align_mode == "DISABLE":
             self.config.set_align_mode(ob.OBAlignMode.DISABLE)
@@ -114,6 +119,11 @@ class OrbbecCamera:
                 align_to_stream=ob.OBStreamType.COLOR_STREAM
             )
             logger.info("Software D2C alignment target: color stream")
+
+    @staticmethod
+    def _describe_profile(profile) -> dict:
+        return {"width": profile.get_width(), "height": profile.get_height(),
+                "fps": profile.get_fps(), "format": profile.get_format().name}
 
     def _profile_options(self, stream_type: str):
         options = self.stream_config[stream_type]
@@ -216,28 +226,28 @@ class OrbbecCamera:
 
     def _configure_color(self) -> None:
         options = self.stream_config["color"]
-        if options["auto_exposure"] is not False and (
-            options["exposure"] is not None or options["gain"] is not None
+        if options.get("auto_exposure") is not False and (
+            options.get("exposure") is not None or options.get("gain") is not None
         ):
             raise ValueError("设置 color.exposure/gain 前必须关闭自动曝光")
         self._set_bool_property(
-            "OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", options["auto_exposure"]
+            "OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", options.get("auto_exposure")
         )
         self._set_int_property(
-            "OB_PROP_COLOR_EXPOSURE_INT", options["exposure"]
+            "OB_PROP_COLOR_EXPOSURE_INT", options.get("exposure")
         )
-        self._set_int_property("OB_PROP_COLOR_GAIN_INT", options["gain"])
+        self._set_int_property("OB_PROP_COLOR_GAIN_INT", options.get("gain"))
         if (
-            options["auto_white_balance"] is not False
-            and options["white_balance"] is not None
+            options.get("auto_white_balance") is not False
+            and options.get("white_balance") is not None
         ):
             raise ValueError("设置 color.white_balance 前必须关闭自动白平衡")
         self._set_bool_property(
             "OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL",
-            options["auto_white_balance"],
+            options.get("auto_white_balance"),
         )
         self._set_int_property(
-            "OB_PROP_COLOR_WHITE_BALANCE_INT", options["white_balance"]
+            "OB_PROP_COLOR_WHITE_BALANCE_INT", options.get("white_balance")
         )
         for key, property_name in (
             ("brightness", "OB_PROP_COLOR_BRIGHTNESS_INT"),
@@ -245,8 +255,8 @@ class OrbbecCamera:
             ("saturation", "OB_PROP_COLOR_SATURATION_INT"),
             ("contrast", "OB_PROP_COLOR_CONTRAST_INT"),
         ):
-            self._set_int_property(property_name, options[key])
-        frequency = options["power_line_frequency"]
+            self._set_int_property(property_name, options.get(key))
+        frequency = options.get("power_line_frequency")
         if frequency not in (None, 0, 50, 60):
             raise ValueError("color.power_line_frequency 只能为 0、50、60 或 null")
         if frequency is not None:
@@ -257,17 +267,17 @@ class OrbbecCamera:
 
     def _configure_depth(self) -> None:
         options = self.stream_config["depth"]
-        if options["auto_exposure"] is not False and (
-            options["exposure"] is not None or options["gain"] is not None
+        if options.get("auto_exposure") is not False and (
+            options.get("exposure") is not None or options.get("gain") is not None
         ):
             raise ValueError("设置 depth.exposure/gain 前必须关闭自动曝光")
         self._set_bool_property(
-            "OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL", options["auto_exposure"]
+            "OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL", options.get("auto_exposure")
         )
         self._set_int_property(
-            "OB_PROP_DEPTH_EXPOSURE_INT", options["exposure"]
+            "OB_PROP_DEPTH_EXPOSURE_INT", options.get("exposure")
         )
-        self._set_int_property("OB_PROP_DEPTH_GAIN_INT", options["gain"])
+        self._set_int_property("OB_PROP_DEPTH_GAIN_INT", options.get("gain"))
 
     def start(self) -> None:
         if self._running.is_set():
@@ -306,29 +316,12 @@ class OrbbecCamera:
     def _capture_loop(self) -> None:
         while self._running.is_set():
             try:
-                frames = self.pipeline.wait_for_frames(1000)
-                if frames is None:
+                sample = self.read_sample(1000)
+                if sample is None:
                     continue
-                if self._align_filter is not None:
-                    frames = self._align_filter.process(frames)
-                    if frames is None:
-                        continue
                 timestamp = time.time()
-                if "color" in self.stream_types:
-                    color_frame = frames.get_color_frame()
-                    if color_frame is not None:
-                        self._save_packet(
-                            "color", timestamp,
-                            self._color_frame_to_bgr(color_frame),
-                        )
-                if "depth" in self.stream_types:
-                    depth_frame = frames.get_depth_frame()
-                    if depth_frame is not None:
-                        self._save_packet(
-                            "depth", timestamp,
-                            self._depth_frame_to_uint16(depth_frame),
-                            depth_frame.get_depth_scale(),
-                        )
+                for name, raw in sample.frames.items():
+                    self._save_packet(name, timestamp, raw.image, raw.depth_scale)
             except Exception as exc:
                 if self._running.is_set():
                     self._capture_error = exc
@@ -336,6 +329,34 @@ class OrbbecCamera:
                         "Orbbec capture failed; retrying: serial=%s", self.device_sn
                     )
                     time.sleep(0.1)
+
+    def read_sample(self, timeout_ms: int) -> Optional[Sample]:
+        """Read one SDK delivery, retaining original member identity across alignment."""
+        frames = self.pipeline.wait_for_frames(timeout_ms)
+        if frames is None:
+            return None
+        members = {}
+        color = frames.get_color_frame() if "color" in self.stream_types else None
+        if color is not None:
+            members["color"] = self._raw_frame(color, self._color_frame_to_bgr(color))
+        depth = frames.get_depth_frame() if "depth" in self.stream_types else None
+        if depth is not None:
+            output = depth
+            if self._align_filter is not None:
+                aligned = self._align_filter.process(frames) if color is not None else None
+                output = aligned.as_frame_set().get_depth_frame() if aligned is not None else None
+            if output is not None:
+                members["depth"] = self._raw_frame(
+                    depth, self._depth_frame_to_uint16(output), output.get_depth_scale()
+                )
+        return Sample(members, grouped=len(members) == 2) if members else None
+
+    @staticmethod
+    def _raw_frame(frame, image: np.ndarray, scale: Optional[float] = None) -> RawFrame:
+        micros = frame.get_timestamp_us()
+        has_timestamp = isinstance(micros, int) and micros > 0
+        return RawFrame(image, frame.get_index(), scale, micros / 1000 if has_timestamp else None,
+                        "orbbec_device" if has_timestamp else None)
 
     def _save_packet(
         self,

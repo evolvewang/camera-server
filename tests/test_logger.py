@@ -1,10 +1,10 @@
 import logging
 import unittest
 from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 
-from core.config import ROOT_DIR, app_config
+from core.config import app_config
 from core.logger import (
-    Color,
     LOG_DIR,
     LOG_LEVEL,
     BACKUP_COUNT,
@@ -14,7 +14,7 @@ from core.logger import (
 
 class LoggerConfigTest(unittest.TestCase):
     def test_uses_yaml_settings_and_project_log_directory(self):
-        self.assertEqual(LOG_DIR, ROOT_DIR / "log")
+        self.assertEqual(LOG_DIR, Path(app_config["project"]["directory"]) / "logs")
         self.assertEqual(
             LOG_LEVEL,
             getattr(logging, app_config["logging"]["level"].upper()),
@@ -32,27 +32,10 @@ class LoggerConfigTest(unittest.TestCase):
         self.assertTrue(
             any(type(item) is logging.StreamHandler for item in handlers)
         )
-        self.assertTrue(
-            any(isinstance(item, TimedRotatingFileHandler) for item in handlers)
-        )
-
-    def test_color_only_exposes_used_constants(self):
-        color_names = {
-            name
-            for name in vars(Color)
-            if name.isupper() and not name.startswith("__")
-        }
+        file_handler = next(item for item in handlers if isinstance(item, TimedRotatingFileHandler))
         self.assertEqual(
-            color_names,
-            {
-                "RESET",
-                "FG_CYAN",
-                "FG_BRIGHT_RED",
-                "FG_BRIGHT_GREEN",
-                "FG_BRIGHT_YELLOW",
-                "FG_BRIGHT_WHITE",
-                "BG_RED",
-            },
+            Path(file_handler.baseFilename),
+            (LOG_DIR / (app_config["project"]["name"] + ".log")).resolve(),
         )
 
 

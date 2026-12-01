@@ -48,6 +48,7 @@ stream:
   jpeg_quality: 85
 
 zmq:
+  control_endpoint: "tcp://0.0.0.0:5560"
   # 服务端监听地址。0.0.0.0 表示允许其他主机连接。
   publisher_endpoint: "tcp://0.0.0.0:5558"
   send_hwm: 2

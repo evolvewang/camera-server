@@ -1,4 +1,3 @@
-import copy
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,12 +6,17 @@ import numpy as np
 import pyorbbecsdk as ob
 
 from camera.orbbec_camera import OrbbecCamera
-from core.config import app_config
 
 
 class OrbbecConfigTest(unittest.TestCase):
     def setUp(self):
-        self.settings = copy.deepcopy(app_config["stream"])
+        profile = {"width": 1280, "height": 720, "fps": 30, "auto_exposure": True}
+        self.settings = {
+            "type": "depth_and_color",
+            "align_mode": "DISABLE",
+            "color": {**profile, "format": "MJPG", "auto_white_balance": True},
+            "depth": {**profile, "format": "Y16"},
+        }
         self.device = MagicMock()
         self.device.is_property_supported.return_value = True
         self.device.get_int_property_range.return_value = SimpleNamespace(
@@ -146,6 +150,36 @@ class OrbbecConfigTest(unittest.TestCase):
         self.assertEqual(depth_packet.depth_scale, 0.1)
         np.testing.assert_array_equal(color_packet.frame, color_data)
         np.testing.assert_array_equal(depth_packet.frame, depth_data)
+
+    def test_sample_preserves_sdk_members_and_alignment_identity(self):
+        camera = OrbbecCamera("FAKE_SN", self.settings)
+        frames = self.pipeline.wait_for_frames.return_value
+        color = frames.get_color_frame.return_value
+        color.get_index.return_value = 14
+        color.get_timestamp_us.return_value = 1002000
+        color.get_width.return_value = color.get_height.return_value = 2
+        color.get_format.return_value = ob.OBFormat.BGR
+        color.get_data.return_value = bytes(12)
+        depth = frames.get_depth_frame.return_value
+        depth.get_index.return_value = 42
+        depth.get_timestamp_us.return_value = 1005000
+        camera._align_filter = MagicMock()
+        aligned = camera._align_filter.process.return_value.as_frame_set.return_value.get_depth_frame.return_value
+        aligned.get_format.return_value = ob.OBFormat.Y16
+        aligned.get_width.return_value = aligned.get_height.return_value = 2
+        aligned.get_depth_scale.return_value = 0.25
+        aligned.get_data.return_value = np.array([1, 10, 100, 65535], dtype=np.uint16).tobytes()
+
+        sample = camera.read_sample(50)
+        self.assertTrue(sample.grouped)
+        self.assertEqual(sample.frames["color"].sequence, 14)
+        output = sample.frames["depth"]
+        self.assertEqual(output.sequence, 42)
+        self.assertEqual(output.device_ms - sample.frames["color"].device_ms, 3)
+        self.assertEqual(output.depth_scale, 0.25)
+        self.assertEqual(int(output.image[1, 1]), 65535)
+        frames.get_depth_frame.return_value = None
+        self.assertFalse(camera.read_sample(50).grouped)
 
 
 if __name__ == "__main__":
