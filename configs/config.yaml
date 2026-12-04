@@ -12,40 +12,58 @@ logging:
   # 备份文件数量
   backup_count: 30
 
-camera:
-  device_sn: "AY69663008J"
+cameras:
+  # 每个条目对应一台物理相机。相机可以在服务启动后接入。
+  - device_sn: "AY69663008J"  # Orbbec Gemini 2
+    driver: orbbec
+    streams: [color, depth]
+    align_mode: SW_D2C
+    color:
+      width: 1280
+      height: 720
+      format: MJPG
+      fps: 30
+      auto_exposure: true
+      exposure: null
+      gain: null
+      auto_white_balance: true
+      white_balance: null
+      brightness: null
+      sharpness: null
+      saturation: null
+      contrast: null
+      # null 表示保持设备当前值；可填 0、50 或 60（Hz）
+      power_line_frequency: null
+    depth:
+      # 原生 Y16 为 1280×800，对齐到 1280×720 彩色坐标系。
+      width: 1280
+      height: 800
+      format: Y16
+      fps: 30
+      auto_exposure: true
+      exposure: null
+      gain: null
 
-stream:
-  # color / depth / depth_and_color
-  type: "depth_and_color"
-  # DISABLE / HW_D2C / SW_D2C；仅双流时可开启对齐
-  align_mode: "SW_D2C"
-  color:
-    width: 1280
-    height: 720
-    format: "MJPG"
-    fps: 30
-    auto_exposure: true
-    exposure: null
-    gain: null
-    auto_white_balance: true
-    white_balance: null
-    brightness: null
-    sharpness: null
-    saturation: null
-    contrast: null
-    # null 表示保持设备当前值；可填 0、50 或 60（Hz）
-    power_line_frequency: null
-  depth:
-    # Gemini 2 原生 Y16 为 1280×800；SW_D2C 输出到 1280×720 彩色坐标系。
-    width: 1280
-    height: 800
-    format: "Y16"
-    fps: 30
-    auto_exposure: true
-    exposure: null
-    gain: null
-  # 影响 PUB 和拍照响应的 color JPEG 编码，不改变相机 MJPG 格式
+  - device_sn: "CPC7B530001A"  # Orbbec Gemini 336L
+    driver: orbbec
+    streams: [color, depth]
+    align_mode: SW_D2C
+    color:
+      width: 1280
+      height: 720
+      format: MJPG
+      fps: 30
+      auto_exposure: true
+      auto_white_balance: true
+    depth:
+      width: 1280
+      height: 720
+      format: Y16
+      fps: 30
+      auto_exposure: true
+
+encoding:
+  # 所有相机的 PUB 和拍照响应共用此 JPEG 编码质量。
   jpeg_quality: 85
 
 zmq:
