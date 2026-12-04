@@ -13,13 +13,13 @@ logging:
   backup_count: 30
 
 camera:
-  device_sn: "CPC7B530001A"
+  device_sn: "AY69663008J"
 
 stream:
   # color / depth / depth_and_color
   type: "depth_and_color"
   # DISABLE / HW_D2C / SW_D2C；仅双流时可开启对齐
-  align_mode: "DISABLE"
+  align_mode: "SW_D2C"
   color:
     width: 1280
     height: 720
@@ -37,8 +37,9 @@ stream:
     # null 表示保持设备当前值；可填 0、50 或 60（Hz）
     power_line_frequency: null
   depth:
+    # Gemini 2 原生 Y16 为 1280×800；SW_D2C 输出到 1280×720 彩色坐标系。
     width: 1280
-    height: 720
+    height: 800
     format: "Y16"
     fps: 30
     auto_exposure: true
