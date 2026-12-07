@@ -22,14 +22,18 @@
 
 | 配置位置 | 怎么填 |
 | --- | --- |
-| 单机 `camera.device_sn` | 填物理 SN。启动时本机恰有一台 Orbbec，也可以填空字符串自动选择。|
-| 单机 `stream.type` | `color`、`depth` 或 `depth_and_color`。只为启用的流配置设备支持的宽、高、格式和帧率。|
-| `stream.color` / `stream.depth` | 自动曝光开启时，手动曝光和增益留空。彩色自动白平衡开启时，手动白平衡留空。|
-| `stream.align_mode` | 双流可选 `DISABLE`（原始坐标）、`SW_D2C`（主机把深度投影到彩色坐标）、`HW_D2C`（设备执行，需要兼容的彩色和深度 Profile）。单流使用 `DISABLE`。|
-| 编码与缓存 | 单机 `stream.jpeg_quality`、多机 `encoding.jpeg_quality` 控制彩色 JPEG 质量（1–100）。`zmq.snapshot_max_frame_age_ms` 限制缓存帧龄，`zmq.send_hwm` 设置视频发送队列上限。|
+| `cameras[].device_sn`、`driver` | 每台相机一个条目，填写唯一的物理 SN（带引号）和驱动名。当前使用 `orbbec`。|
+| `streams` | 本台启用的流，可填 `[color]`、`[depth]` 或 `[color, depth]`。|
+| `color`、`depth` | 在本台条目内填写各路的宽、高、格式和帧率。启用自动曝光时，手动曝光和增益留空。启用自动白平衡时，手动白平衡留空。|
+| `align_mode` | 本台双流可选 `DISABLE`（原始坐标）、`SW_D2C`（主机将深度投影到彩色坐标）或 `HW_D2C`（设备执行，需要兼容的两路 Profile）。单流使用 `DISABLE`。|
+| 编码与缓存 | 所有设备共用 `encoding.jpeg_quality` 控制彩色 JPEG 质量（1–100）。`zmq.snapshot_max_frame_age_ms` 限制缓存帧龄，`zmq.send_hwm` 设置视频发送队列上限。|
 | 日志 | 级别及保留数量由 `logging.level`、`logging.backup_count` 控制。日志写入 `project.directory` 下的 `logs/<项目名>.log`。|
 
-**多机示例。** 保留 `project`、`logging`、`zmq`，用下面两段替换原来的 `camera` 和 `stream`。每台填写唯一物理 SN 和实际支持的 Profile。示例中的两台分别启用 RGB-D 和纯彩色。
+当前 Gemini 336L 使用 `SW_D2C`：彩色（MJPG）与深度（Y16）均以 1280×720、30 FPS 采集，服务端将深度投影到彩色坐标后发布。切换回 Gemini 2 时，可使用已验证的 `HW_D2C` 组合：彩色采集 1280×720 MJPG，深度采集 1280×800 Y16，均为 30 FPS。两种配置的对齐输出均为 1280×720。`active_profiles` 显示采集规格，实际输出尺寸见帧元数据。
+
+默认配置为两个 SN 分别保存参数，其中 Gemini 2 保留 `SW_D2C`。只连接其中一台时，该设备可以采集，未接入的 SN 仍列在设备清单中。全部离线时也可查询设备和状态，向离线 SN 拍照返回 `DEVICE_OFFLINE`。服务按 SN 在后台重试，间隔最长 15 秒，接入已配置的设备后自动使用该条目的参数。
+
+下面的例子分别启用 RGB-D 和纯彩色。旧版单机 `camera` 和 `stream` 写法仍受支持；其中留空 SN 的自动选择模式要求启动时恰好发现一台 Orbbec。
 
 ```yaml
 encoding: {jpeg_quality: 85}
@@ -86,6 +90,12 @@ with CameraClient("127.0.0.1") as client:
 | [zmq_snapshot_client.py](zmq_snapshot_client.py) | 旧客户端直连 5559 | 与 `CameraClient.capture()` 都能拍照。旧协议按路读最近缓存，支持预览和保存；需要 RGB-D 同组保证时使用 `CameraClient.capture()`。|
 
 ## 如何逐项测试
+
+**测 ArUco 中心深度抖动**可运行 `python aruco_pixel_depth.py`。固定相机和纸张，在脚本末尾设置 `duration_seconds`（默认 30 秒）、`marker_ids`（默认 0～23）、字典和预览开关。脚本连续请求新的对齐 RGB-D 帧组，逐码读取当帧中心的单像素深度，同时读取该码首次识别的固定像素作为对照。Q 或 Esc 可提前结束并保存。
+
+每次结果在 `data/depth_jitter/<时间>/`。`samples.csv` 每个采样帧对每个目标 ID 保留一行，含帧号、像素和深度；漏检、重复 ID 和无效深度分别标记。`summary.csv` 汇总各码有效数、平均深度、深度标准差、峰峰值、P95−P05、中心像素波动和固定像素深度标准差。零深度不计入毫米统计；中心波动按实际采样的整数像素计算。`run.json` 记录设备、实际采集规格、目标时长、实测时长和分析帧组数。
+
+**手持相机检查棋盘格畸变**时，在相机主机启动服务，并在第二个终端运行 `python check_board_distortion.py`。先在脚本末尾按实物填写 `inner_corners`（列、行内角点数）。将预览窗口置于前台，停稳后按空格拍摄，按 Q 或 Esc 结束。每次运行的原始彩色 PNG、对应彩色标定参数和逐张 `results.csv` 保存在 `data/board_distortion/` 的时间子目录。比较同一张图的 `raw_rms_px` 和 `corrected_rms_px` 可判断校正后棋盘格行列是否更直。该分析只使用彩色流。
 
 先启动服务，再从仓库根目录运行需要的脚本。每个文件都有自己的测试函数，连接参数和调用都在末尾的 `if __name__ == "__main__":`。修改 `host` 可连接其他主机；`device_sn` 留空时选择唯一就绪设备。多台就绪或要查询某台离线设备时，填写其物理 SN。
 

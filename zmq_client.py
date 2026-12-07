@@ -171,7 +171,7 @@ def main(
 
 
 if __name__ == "__main__":
-    device_sn = "CPC7B530001A"
+    device_sn = "AY69663008J"
     endpoint = "tcp://127.0.0.1:5558"
     receive_timeout_ms = 5000
     receive_hwm = 2
