@@ -9,8 +9,106 @@ from service.camera_session import CameraSession
 logger = get_logger(__name__)
 
 
+_COLOR_GROUPS = {
+    "exposure": {"auto": "auto_exposure", "time_us": "exposure_us", "gain": "gain",
+                 "brightness": "brightness", "power_line_frequency": "power_line_frequency"},
+    "white_balance": {"auto": "auto_white_balance", "temperature_k": "white_balance"},
+    "image": {"contrast": "contrast", "saturation": "saturation", "sharpness": "sharpness"},
+}
+
+
+def _check_keys(settings: dict, allowed, path: str) -> None:
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path} 必须是配置映射")
+    unknown = settings.keys() - allowed
+    if unknown:
+        raise ValueError(f"{path} 中有未识别的字段: {', '.join(map(str, unknown))}")
+
+
+def _grouped_stream(settings: dict, name: str, path: str) -> dict:
+    """Resolve a grouped stream to the explicit dimensions and properties used by drivers."""
+    groups = _COLOR_GROUPS.keys() if name == "color" else {"align_mode", "auto_exposure", "exposure", "gain"}
+    _check_keys(settings, {"profile"} | groups, path)
+    profile = settings["profile"]
+    _check_keys(profile, {"width", "height", "fps", "format"}, f"{path}.profile")
+    options = profile.copy()
+    if name == "depth":
+        options.update((k, v) for k, v in settings.items() if k != "profile")
+        return options
+    for group, fields in _COLOR_GROUPS.items():
+        values = settings.get(group, {})
+        _check_keys(values, fields.keys(), f"{path}.{group}")
+        for key, value in values.items():
+            expected = bool if key == "auto" else int
+            if value is not None and type(value) is not expected:
+                raise ValueError(f"{path}.{group}.{key} 必须为 {expected.__name__} 或 null")
+            options[fields[key]] = value
+    if options.get("exposure_us") is not None and options["exposure_us"] < 0:
+        raise ValueError(f"{path}.exposure.time_us 必须为非负整数或 null")
+    if options.get("power_line_frequency") not in (None, 0, 50, 60):
+        raise ValueError(f"{path}.exposure.power_line_frequency 只支持 0、50、60 或 null")
+    if options.get("auto_exposure") is not False and (
+            options.get("exposure_us") is not None or options.get("gain") is not None):
+        raise ValueError(f"{path}: 手动设置 time_us 或 gain 需要 exposure.auto 为 false")
+    if options.get("white_balance") is not None and options.get("auto_white_balance") is not False:
+        raise ValueError(f"{path}: 手动设置 temperature_k 需要 white_balance.auto 为 false")
+    return options
+
+
+def _stream_options(settings: dict, name: str, sn: str) -> dict:
+    path = f"{sn}.streams.{name}"
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path} 必须是配置映射")
+    if "profile" in settings:
+        settings = _grouped_stream(settings, name, path)
+    elif ("image" in settings or isinstance(settings.get("exposure"), dict)
+          or isinstance(settings.get("white_balance"), dict)):
+        raise ValueError(f"{path}: 分组配置需要 profile")
+    for key in ("width", "height", "fps"):
+        if type(settings.get(key)) is not int or settings[key] <= 0:
+            raise ValueError(f"{path}: {key} 必须为正整数")
+    if not isinstance(settings.get("format"), str):
+        raise ValueError(f"{path}: format 必须为字符串")
+    return settings
+
+
+def _normalize_streams(spec: dict) -> dict:
+    """Convert deployment YAML into the stream list and profiles used by drivers."""
+    sn = spec["device_sn"]
+    streams = spec.get("streams")
+    if not isinstance(streams, (dict, list)) or not streams:
+        raise ValueError(f"{sn}: streams must contain color or depth")
+    names = list(streams)
+    if any(n not in ("color", "depth") for n in names) or len(names) != len(set(names)):
+        raise ValueError(f"Invalid streams for {sn}: {names!r}")
+
+    if isinstance(streams, dict):
+        if any(key in spec for key in ("color", "depth", "align_mode")):
+            raise ValueError(f"{sn}: place profiles under streams and align_mode under streams.depth")
+        profiles = streams
+    else:
+        # Older deployments list the enabled names separately from their profiles.
+        profiles = {name: spec.get(name) for name in names}
+
+    profiles = {name: _stream_options(settings, name, sn) for name, settings in profiles.items()}
+    if profiles.get("color", {}).get("align_mode", "DISABLE") != "DISABLE":
+        raise ValueError(f"{sn}: color supports only DISABLE; configure D2C under streams.depth.align_mode")
+
+    depth = profiles.get("depth", {})
+    if "align_mode" in depth and "align_mode" in spec and depth["align_mode"] != spec["align_mode"]:
+        raise ValueError(f"{sn}: conflicting depth and camera align_mode settings")
+    align_mode = depth.get("align_mode", spec.get("align_mode", "DISABLE"))
+    if align_mode not in ("DISABLE", "SW_D2C", "HW_D2C"):
+        raise ValueError(f"{sn}: unsupported depth align_mode {align_mode!r}")
+    if align_mode != "DISABLE" and len(names) != 2:
+        raise ValueError(f"{sn}: {align_mode} requires both color and depth")
+    if spec["driver"] == "hik2d" and names != ["color"]:
+        raise ValueError("Hik 2D supports color only")
+    return {**spec, **profiles, "streams": names, "align_mode": align_mode}
+
+
 def camera_specs(config: dict) -> list[dict]:
-    """Normalize the old single-camera schema or validate a multi-camera deployment."""
+    """Validate configured cameras and resolve current and legacy stream layouts."""
     if "cameras" not in config:
         stream = config["stream"]
         mode = stream["type"]
@@ -31,25 +129,14 @@ def camera_specs(config: dict) -> list[dict]:
     if not isinstance(specs, list) or not specs:
         raise ValueError("cameras must be a nonempty list")
     seen = set()
+    normalized = []
     for spec in specs:
         sn = spec["device_sn"]
-        streams = spec["streams"]
         if not isinstance(sn, str) or not sn.strip() or sn != sn.strip() or sn in seen:
             raise ValueError(f"Invalid or duplicate device_sn: {sn!r}")
         seen.add(sn)
-        if (not isinstance(streams, list) or not streams or any(n not in ("color", "depth") for n in streams)
-                or len(streams) != len(set(streams))):
-            raise ValueError(f"Invalid streams for {sn}")
-        if spec["driver"] == "hik2d" and streams != ["color"]:
-            raise ValueError("Hik 2D supports color only")
-        if len(streams) == 1 and spec.get("align_mode", "DISABLE") != "DISABLE":
-            raise ValueError("Alignment requires both streams")
-        for name in streams:
-            profile = spec.get(name, {})
-            if (not isinstance(profile.get("format"), str) or
-                    any(type(profile.get(k)) is not int or profile[k] <= 0 for k in ("width", "height", "fps"))):
-                raise ValueError(f"Invalid {name} profile for {sn}: width, height, fps and format required")
-    return specs
+        normalized.append(_normalize_streams(spec))
+    return normalized
 
 
 class CameraService:

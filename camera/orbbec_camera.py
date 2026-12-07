@@ -14,6 +14,9 @@ from core.logger import get_logger
 
 logger = get_logger(__name__)
 
+# Color exposure duration represented by one SDK property unit, keyed by USB product ID.
+_COLOR_EXPOSURE_UNIT_US = {0x0670: 1, 0x0807: 100}  # Gemini 2, Gemini 336L
+
 
 class FramePacket(NamedTuple):
     frame_id: int
@@ -118,6 +121,7 @@ class OrbbecCamera:
             self._align_filter = ob.AlignFilter(
                 align_to_stream=ob.OBStreamType.COLOR_STREAM
             )
+            self._align_filter.set_match_target_resolution(True)
             logger.info("Software D2C alignment target: color stream")
 
     @staticmethod
@@ -224,17 +228,33 @@ class OrbbecCamera:
         self.device.set_int_property(property_id, value)
         logger.info("Set %s=%s", name, value)
 
+    def _color_exposure_value(self, options: dict) -> Optional[int]:
+        time_us = options.get("exposure_us")
+        if time_us is None:
+            return options.get("exposure")  # Legacy YAML uses native SDK units.
+        if type(time_us) is not int or time_us < 0 or options.get("exposure") is not None:
+            raise ValueError("color.exposure.time_us 必须是单独配置的非负整数")
+        info = self.device.get_device_info()
+        unit = _COLOR_EXPOSURE_UNIT_US.get(info.get_pid())
+        if unit is None:
+            raise ValueError(f"尚未定义 {info.get_name()} 的彩色曝光单位，无法应用 time_us")
+        value, remainder = divmod(time_us, unit)
+        if remainder:
+            raise ValueError(f"{info.get_name()} 的 color.exposure.time_us 必须是 {unit} µs 的整数倍")
+        return value
+
     def _configure_color(self) -> None:
         options = self.stream_config["color"]
+        exposure = self._color_exposure_value(options)
         if options.get("auto_exposure") is not False and (
-            options.get("exposure") is not None or options.get("gain") is not None
+            exposure is not None or options.get("gain") is not None
         ):
             raise ValueError("设置 color.exposure/gain 前必须关闭自动曝光")
         self._set_bool_property(
             "OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", options.get("auto_exposure")
         )
         self._set_int_property(
-            "OB_PROP_COLOR_EXPOSURE_INT", options.get("exposure")
+            "OB_PROP_COLOR_EXPOSURE_INT", exposure
         )
         self._set_int_property("OB_PROP_COLOR_GAIN_INT", options.get("gain"))
         if (
@@ -345,6 +365,11 @@ class OrbbecCamera:
             if self._align_filter is not None:
                 aligned = self._align_filter.process(frames) if color is not None else None
                 output = aligned.as_frame_set().get_depth_frame() if aligned is not None else None
+                if output is not None:
+                    depth_shape = (output.get_height(), output.get_width())
+                    color_shape = members["color"].image.shape[:2]
+                    if depth_shape != color_shape:
+                        raise RuntimeError(f"SW_D2C 输出尺寸异常: depth={depth_shape}, color={color_shape}")
             if output is not None:
                 members["depth"] = self._raw_frame(
                     depth, self._depth_frame_to_uint16(output), output.get_depth_scale()

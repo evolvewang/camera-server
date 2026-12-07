@@ -23,31 +23,38 @@
 | 配置位置 | 怎么填 |
 | --- | --- |
 | `cameras[].device_sn`、`driver` | 每台相机一个条目，填写唯一的物理 SN（带引号）和驱动名。当前使用 `orbbec`。|
-| `streams` | 本台启用的流，可填 `[color]`、`[depth]` 或 `[color, depth]`。|
-| `color`、`depth` | 在本台条目内填写各路的宽、高、格式和帧率。启用自动曝光时，手动曝光和增益留空。启用自动白平衡时，手动白平衡留空。|
-| `align_mode` | 本台双流可选 `DISABLE`（原始坐标）、`SW_D2C`（主机将深度投影到彩色坐标）或 `HW_D2C`（设备执行，需要兼容的两路 Profile）。单流使用 `DISABLE`。|
+| `cameras[].streams` | 写入 `color` 就启用彩色流，写入 `depth` 就启用深度流，至少填写一路。|
+| 每路的 `profile` | `width` 和 `height` 分别填写像素宽度和高度，均为正整数。两者与 `format`、`fps` 须为相机支持的同一采集规格。深度填写对齐前的原生分辨率。|
+| `color.exposure` | `auto` 控制自动曝光。设为 `false` 后可填 `time_us`（微秒）和 `gain`。Gemini 2 和 336L 的 10 ms 均填 `10000`，336L 只接受 100 µs 的整数倍。组内还可设置 `brightness`、`power_line_frequency`。|
+| `color.white_balance`、`color.image` | `white_balance.auto` 设为 `false` 后可填 `temperature_k`（K）。`image` 组控制锐化、饱和度和对比度。可选组可省略，控制项省略或填 `null` 均跳过写入。|
+| `streams.depth.align_mode` | 默认 `DISABLE`，输出原始深度坐标。同时启用彩色流时，可用 `SW_D2C` 在主机上将深度投影到彩色坐标，或用 `HW_D2C` 在设备上执行对齐。硬件对齐需要两路 Profile 兼容。|
 | 编码与缓存 | 所有设备共用 `encoding.jpeg_quality` 控制彩色 JPEG 质量（1–100）。`zmq.snapshot_max_frame_age_ms` 限制缓存帧龄，`zmq.send_hwm` 设置视频发送队列上限。|
 | 日志 | 级别及保留数量由 `logging.level`、`logging.backup_count` 控制。日志写入 `project.directory` 下的 `logs/<项目名>.log`。|
 
-当前 Gemini 336L 使用 `SW_D2C`：彩色（MJPG）与深度（Y16）均以 1280×720、30 FPS 采集，服务端将深度投影到彩色坐标后发布。切换回 Gemini 2 时，可使用已验证的 `HW_D2C` 组合：彩色采集 1280×720 MJPG，深度采集 1280×800 Y16，均为 30 FPS。两种配置的对齐输出均为 1280×720。`active_profiles` 显示采集规格，实际输出尺寸见帧元数据。
+Gemini 2 的彩色采集为 1920×1080 MJPG，深度采集为 1280×800 Y16，两路均配置为 30 FPS。`SW_D2C` 将深度投影到彩色像素网格，输出 1080 行、1920 列。对同组图像，彩色像素 `color[v, u]` 对应的毫米深度为 `depth[v, u] * depth_scale`，深度值为 0 表示该位置没有有效测量。Gemini 336L 的双流配置为 1280×720、30 FPS，也使用 `SW_D2C`。`active_profiles` 显示采集规格，实际输出尺寸见帧元数据。
 
 默认配置为两个 SN 分别保存参数，其中 Gemini 2 保留 `SW_D2C`。只连接其中一台时，该设备可以采集，未接入的 SN 仍列在设备清单中。全部离线时也可查询设备和状态，向离线 SN 拍照返回 `DEVICE_OFFLINE`。服务按 SN 在后台重试，间隔最长 15 秒，接入已配置的设备后自动使用该条目的参数。
 
-下面的例子分别启用 RGB-D 和纯彩色。旧版单机 `camera` 和 `stream` 写法仍受支持；其中留空 SN 的自动选择模式要求启动时恰好发现一台 Orbbec。
+下面的例子分别启用深度对齐到彩色的 RGB-D 和纯彩色。仅采集原始深度时，只写 `streams.depth` 并省略 `align_mode`。服务兼容分开填写 `width`、`height` 的平铺配置、旧版多机流名列表及旧单机 `camera` 和 `stream` 配置。同一路迁移到分组格式时，一并迁移采集规格与彩色控制。旧彩色 `exposure` 数值沿用 SDK 原始单位；迁移到 `exposure.time_us` 时，Gemini 2 原值照填，336L 原值乘 100。旧单机配置留空 SN 时，启动时需恰好发现一台 Orbbec。
 
 ```yaml
 encoding: {jpeg_quality: 85}
 cameras:
   - driver: orbbec
     device_sn: "OB-DEMO-01"
-    streams: [color, depth]
-    align_mode: DISABLE
-    color: {width: 1280, height: 720, fps: 30, format: MJPG}
-    depth: {width: 1280, height: 720, fps: 30, format: Y16}
+    streams:
+      color:
+        profile: {width: 1280, height: 720, fps: 30, format: MJPG}
+        exposure: {auto: true}
+        white_balance: {auto: true}
+      depth:
+        profile: {width: 1280, height: 720, fps: 30, format: Y16}
+        align_mode: SW_D2C
   - driver: orbbec
     device_sn: "OB-DEMO-02"
-    streams: [color]
-    color: {width: 1280, height: 720, fps: 30, format: MJPG}
+    streams:
+      color:
+        profile: {width: 1280, height: 720, fps: 30, format: MJPG}
 ```
 
 ## 客户端接口
