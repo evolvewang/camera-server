@@ -48,6 +48,27 @@ cameras:
         exposure: null            # null 或 200～5000 µs，步长 1 µs。
         gain: null                # null 或 1000、1100、1200、…、15000，步长 100。
 
+  - device_sn: "AY6966300GF"  # Orbbec Gemini 2，USB 3.0，固件 1.4.92。
+    driver: orbbec
+    streams:
+      color:
+        profile:
+          width: 1920
+          height: 1080
+          format: MJPG
+          fps: 30
+        exposure:
+          auto: true
+        white_balance:
+          auto: true
+      depth:
+        align_mode: SW_D2C
+        profile:
+          width: 1280
+          height: 800
+          format: Y16
+          fps: 30
+
   - device_sn: "CPC7B530001A"  # Orbbec Gemini 336L。下列规格取自官方手册，数值步长以设备固件返回值为准。
     driver: orbbec            # 本型号使用 orbbec 驱动。
     streams:                  # 可只写 color、只写 depth，或同时写两路。

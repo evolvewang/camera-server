@@ -16,6 +16,7 @@ class CaptureRequest:
     deadline: float
     generation: int
     baseline: dict[str, int]
+    require_color_alignment: bool = False
 
 
 class CameraSession:
@@ -106,7 +107,7 @@ class CameraSession:
             return self.latest.get(stream_type)
 
     def begin(self, streams, sample="latest", pairing=None, max_skew_ms=None,
-              timeout_ms=1000) -> CaptureRequest:
+              timeout_ms=1000, *, require_color_alignment=False) -> CaptureRequest:
         if (not isinstance(streams, (list, tuple)) or not streams or
                 any(n not in ("color", "depth") for n in streams) or len(set(streams)) != len(streams)):
             raise CameraError("INVALID_REQUEST", "streams must contain unique color/depth names")
@@ -135,8 +136,11 @@ class CameraSession:
                 raise CameraError("SYNC_UNSUPPORTED", "Device cannot provide a trusted frameset")
             if max_skew_ms is not None and not self.info.get("supports_skew_check"):
                 raise CameraError("SYNC_UNSUPPORTED", "No comparable acquisition clocks")
+            if require_color_alignment and self.info.get("aligned_to") != "color":
+                raise CameraError("ALIGNMENT_UNAVAILABLE", "Set streams.depth.align_mode to SW_D2C or HW_D2C")
             return CaptureRequest(tuple(streams), pairing, sample == "next", max_skew_ms,
-                                  time.monotonic() + timeout_ms / 1000, self.generation, self.frame_ids.copy())
+                                  time.monotonic() + timeout_ms / 1000, self.generation, self.frame_ids.copy(),
+                                  require_color_alignment)
 
     def capture(self, request: CaptureRequest, stopping: threading.Event | None = None) -> tuple[dict, dict[str, Packet]]:
         with self.condition:
@@ -160,6 +164,8 @@ class CameraSession:
                     skew = clock = None
                     if request.pairing == "frameset":
                         color, depth = packets["color"], packets["depth"]
+                        if request.require_color_alignment and color.frame.shape[:2] != depth.frame.shape:
+                            raise CameraError("ALIGNMENT_UNAVAILABLE", "Depth and color output dimensions differ")
                         if (color.clock and color.clock == depth.clock and color.device_ms is not None
                                 and depth.device_ms is not None):
                             clock = color.clock
@@ -174,6 +180,6 @@ class CameraSession:
                              "aligned_to": self.info.get("aligned_to"),
                              "frameset_id": self.group_id if request.pairing == "frameset" else None}, packets)
                 except CameraError as exc:
-                    if not request.next_frame or exc.code == "SYNC_UNSUPPORTED":
+                    if not request.next_frame or exc.code in ("SYNC_UNSUPPORTED", "ALIGNMENT_UNAVAILABLE"):
                         raise
                 self.condition.wait(max(0, request.deadline - time.monotonic()))

@@ -59,6 +59,33 @@ cameras:
 
 ## 客户端接口
 
+### 一次请求获取对齐的 RGB 和深度
+
+目标相机须启用 `color`、`depth` 以及 `streams.depth.align_mode: SW_D2C`（或设备支持的 `HW_D2C`）。服务启动后可以运行 `python tests/check_aligned_rgbd.py`，也可以直接在业务代码中取数组：
+
+```python
+from camera_client import CameraClient
+
+with CameraClient("127.0.0.1") as client:
+    frame = client.get_rgbd_frame("目标相机SN")
+    rgb = frame.rgb      # uint8，H × W × 3，顺序为 R、G、B
+    depth = frame.depth  # uint16，H × W，与彩色像素坐标一致
+    y, x = depth.shape[0] // 2, depth.shape[1] // 2
+    depth_mm = float(depth[y, x]) * frame.depth_scale if depth[y, x] else None
+```
+
+默认 `sample="latest"` 返回最近的完整 SDK 帧组，并受 `snapshot_max_frame_age_ms` 限制。连续调用可以返回同一组。使用 `sample="next"` 等待两路帧都更新，可设置 `timeout_ms`（默认 1000）。两路设备时间戳可比较时，`frame.skew_ms` 为实测差值，否则为 `None`。指定 `max_skew_ms=5` 等阈值时，仅接受有可比时间戳且满足该阈值的帧组。
+
+其他语言可向 5560 发送单段 REQ：
+
+```json
+{"rpc_version":1,"request_id":"shot-1","op":"get_rgbd_frame","params":{"device_sn":"目标相机SN"}}
+```
+
+成功响应依次为 JSON、彩色 JPEG 字节、无损深度 PNG16 字节。JSON 的 `result` 包含 `device_sn`、`generation`、`frameset_id`、`pairing`、`skew_ms`、`clock_domain`、`aligned_to` 和按彩色、深度排列的 `frames` 元数据，毫米比例为 `frames[1].depth_scale`。失败时只返回错误 JSON。双流未启用时返回 `STREAM_DISABLED`，设备未开启 D2C 或输出尺寸不匹配时返回 `ALIGNMENT_UNAVAILABLE`，等待新帧超时返回 `CAPTURE_TIMEOUT`。
+
+### 其他查询、拍照与订阅接口
+
 | 目的 | Python 调用 | 读取结果 |
 | --- | --- | --- |
 | 找设备号 | `client.list_devices()` | SN、品牌、型号、配置标志、状态。枚举异常见 `client.driver_errors`。|
@@ -114,6 +141,7 @@ with CameraClient("127.0.0.1") as client:
 | 彩色单拍 | `python tests/check_color_capture.py` | 帧号、BGR 三通道、`uint8` |
 | 深度单拍 | `python tests/check_depth_capture.py` | 原始 `uint16` 和毫米换算比例 |
 | RGB-D 同组拍照 | `python tests/check_rgbd_capture.py` | 帧组号、设备时差和对齐目标；可设置 `max_skew_ms` |
+| 对齐的 RGB-D 数组 | `python tests/check_aligned_rgbd.py` | RGB 与深度数组的形状、帧组号、设备时差、中心像素颜色与毫米深度 |
 | 实时订阅 | `python tests/check_subscription.py` | 指定时限内每路收到的帧数 |
 | 旧版快照 | `python tests/check_legacy_snapshot.py` | 5559 返回的各路缓存帧；同时填入 SN 和流名可单独测试此端口 |
 

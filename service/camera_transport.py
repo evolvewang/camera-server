@@ -159,10 +159,15 @@ class CameraTransport:
                                 raise CameraError("INVALID_REQUEST", "Expected JSON object")
                             rid = req.get("request_id") if isinstance(req.get("request_id"), str) else None
                             op, params = self._parse(req, old)
-                            if op == "capture":
+                            if op in ("capture", "get_rgbd_frame"):
                                 session = self.service.session(params["device_sn"])
                                 args = {k: v for k, v in params.items() if k != "device_sn"}
-                                capture = session.begin(**args)
+                                aligned_rgbd = op == "get_rgbd_frame"
+                                if aligned_rgbd:
+                                    if args.keys() - {"sample", "max_skew_ms", "timeout_ms"}:
+                                        raise CameraError("INVALID_REQUEST", "Unexpected get_rgbd_frame parameter")
+                                    args.update(streams=("color", "depth"), pairing="frameset")
+                                capture = session.begin(**args, require_color_alignment=aligned_rgbd)
                                 sn = session.device_sn
                                 if counts[sn] >= 2 or len(pending) >= workers:
                                     raise CameraError("BUSY", "Capture slots in use")
