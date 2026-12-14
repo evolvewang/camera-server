@@ -82,13 +82,25 @@ class CameraSession:
                 self.state = "ready"
             self.condition.notify_all()
 
+    def _group_timing(self) -> tuple[float | None, str | None]:
+        """Use only comparable device timestamps from this connection's current group."""
+        if not self.group or not self.info.get("supports_skew_check"):
+            return None, None
+        color, depth = self.group["color"], self.group["depth"]
+        if not color.clock or color.clock != depth.clock:
+            return None, None
+        if any(t is None or not math.isfinite(t) for t in (color.device_ms, depth.device_ms)):
+            return None, None
+        return abs(color.device_ms - depth.device_ms), color.clock
+
     def describe(self) -> dict:
         with self.condition:
             online = self.state in ("warming_up", "ready")
             return {**self.info, "device_sn": self.device_sn, "driver": self.spec["driver"],
                     "enabled_streams": list(self.stream_types), "state": self.state,
                     "supports_frameset": online and self.info.get("supports_frameset", False),
-                    "supports_skew_check": online and self.info.get("supports_skew_check", False),
+                    "supports_skew_check": online and self._group_timing()[0] is not None,
+                    "aligned_to": self.info.get("aligned_to") if online else None,
                     "active_profiles": self.info.get("active_profiles", {}) if online else {}}
 
     def status(self) -> dict:
@@ -166,10 +178,7 @@ class CameraSession:
                         color, depth = packets["color"], packets["depth"]
                         if request.require_color_alignment and color.frame.shape[:2] != depth.frame.shape:
                             raise CameraError("ALIGNMENT_UNAVAILABLE", "Depth and color output dimensions differ")
-                        if (color.clock and color.clock == depth.clock and color.device_ms is not None
-                                and depth.device_ms is not None):
-                            clock = color.clock
-                            skew = abs(color.device_ms - depth.device_ms)
+                        skew, clock = self._group_timing()
                         if request.skew is not None:
                             if skew is None:
                                 raise CameraError("SYNC_UNSUPPORTED", "Missing common acquisition timestamps")

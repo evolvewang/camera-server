@@ -20,6 +20,16 @@ class FrameEncodingError(ValueError):
     """OpenCV could not encode an otherwise valid frame."""
 
 
+def _encode_image(extension: str, frame: np.ndarray, params: list[int]) -> bytes:
+    try:
+        success, encoded = cv2.imencode(extension, frame, params)
+    except cv2.error as exc:
+        raise FrameEncodingError(f"{extension} 图像编码失败: {exc}") from exc
+    if not success:
+        raise FrameEncodingError(f"{extension} 图像编码失败")
+    return encoded.tobytes()
+
+
 def encode_frame(
     device_sn: str,
     stream_type: str,
@@ -31,7 +41,7 @@ def encode_frame(
     if stream_type == "color":
         if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("color 帧必须为三通道 uint8 BGR")
-        success, encoded = cv2.imencode(
+        data = _encode_image(
             ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
         )
         encoding, channels = JPEG_ENCODING, 3
@@ -46,13 +56,10 @@ def encode_frame(
             or scale <= 0
         ):
             raise ValueError("depth_scale 必须为正的有限数")
-        success, encoded = cv2.imencode(".png", frame)
+        data = _encode_image(".png", frame, [])
         encoding, channels = DEPTH_ENCODING, 1
     else:
         raise ValueError(f"不支持的视频流: {stream_type}")
-
-    if not success:
-        raise FrameEncodingError(f"{stream_type} 帧编码失败")
 
     metadata = {
         "protocol_version": PROTOCOL_VERSION,
@@ -67,7 +74,7 @@ def encode_frame(
     }
     if stream_type == "depth":
         metadata["depth_scale"] = packet.depth_scale
-    return metadata, encoded.tobytes()
+    return metadata, data
 
 
 def decode_frame(

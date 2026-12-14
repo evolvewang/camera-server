@@ -55,15 +55,24 @@ class OrbbecSource:
                    "supports_frameset": frameset_supported, "supports_skew_check": frameset_supported,
                    "aligned_to": "color" if dual and config["align_mode"] != "DISABLE" else None,
                    "active_profiles": camera.active_profiles})
-            last = time.monotonic()
+            last_update = dict.fromkeys(streams, time.monotonic())
+            last_sequence = {}
             while not stop.is_set():
-                sample = camera.read_sample(250)
-                if sample is None:
-                    if time.monotonic() - last > 5:
-                        raise TimeoutError("Orbbec did not deliver frames for 5 seconds")
-                    continue
-                last = time.monotonic()
-                emit(sample)
+                try:
+                    sample = camera.read_sample(250)
+                except ValueError as exc:
+                    # A malformed runtime buffer should not permanently disable the device.
+                    raise RuntimeError(f"Invalid Orbbec frame: {exc}") from exc
+                now = time.monotonic()
+                if sample is not None:
+                    for name, frame in sample.frames.items():
+                        if name not in last_sequence or frame.sequence > last_sequence[name]:
+                            last_update[name] = now
+                            last_sequence[name] = frame.sequence
+                    emit(sample)
+                stalled = [name for name in streams if now - last_update[name] > 5]
+                if stalled:
+                    raise TimeoutError(f"Orbbec received no new {', '.join(stalled)} frames for 5 seconds")
         finally:
             camera.pipeline.stop()
 

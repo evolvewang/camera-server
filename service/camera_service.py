@@ -192,6 +192,7 @@ class CameraService:
 
     def _run_device(self, session):
         retry = 1
+        previous_error = None
         while not self._stop.is_set():
             with self._lock:
                 conflict = self._conflict(session.device_sn)
@@ -221,8 +222,12 @@ class CameraService:
                     break
                 if session.state == "ready":
                     retry = 1
+                    previous_error = None
                 session.transition("offline", str(exc))
-                logger.warning("Camera %s offline: %s (retry in %ss)", session.device_sn, exc, retry)
+                if str(exc) != previous_error:
+                    logger.warning("Camera %s offline: %s (retry in %ss, backoff up to 15s)",
+                                   session.device_sn, exc, retry)
+                    previous_error = str(exc)
                 self._stop.wait(retry)
                 retry = min(retry * 2, 15)
         session.transition("offline", "Service stopped")

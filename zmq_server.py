@@ -31,8 +31,9 @@ class ZmqVideoServer:
                        else app_config["stream"]["jpeg_quality"])
             self.service = CameraService(specs, drivers, settings["snapshot_max_frame_age_ms"])
             self.transport = CameraTransport(self.service, settings, quality)
-            self.service.start()
+            # Reserve all ports before opening or configuring cameras.
             self.transport.start()
+            self.service.start()
             logger.info("Camera endpoints ready; configured serials: %s", list(self.service.sessions))
             while not self.stop_requested.wait(0.25):
                 if self.transport.error is not None:

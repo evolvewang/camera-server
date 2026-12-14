@@ -1,5 +1,5 @@
 """Python API for discovery, RGB-D capture and live video."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import time
@@ -90,6 +90,7 @@ class RGBDFrame:
     rgb: np.ndarray
     depth: np.ndarray
     depth_scale: float  # Millimetres per depth unit.
+    frame_metadata: dict[str, dict] = field(default_factory=dict)
 
 
 class Subscription:
@@ -205,7 +206,8 @@ class CameraClient:
         if shot.aligned_to != "color" or color.shape[:2] != depth.image.shape:
             raise ValueError("RGB-D response is not aligned to the color pixel grid")
         return RGBDFrame(sn, shot.generation, shot.frameset_id, shot.skew_ms, shot.clock_domain,
-                         cv2.cvtColor(color, cv2.COLOR_BGR2RGB), depth.image, depth.depth_scale)
+                         cv2.cvtColor(color, cv2.COLOR_BGR2RGB), depth.image, depth.depth_scale,
+                         {name: frame.metadata for name, frame in shot.frames.items()})
 
     def _request_capture(self, op, sn, names, sample, pairing, max_skew_ms, timeout_ms) -> CaptureResult:
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:

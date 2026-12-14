@@ -1,5 +1,6 @@
 """Orbbec color/depth acquisition; SDK objects stay in this adapter."""
 
+import math
 import threading
 import time
 from typing import NamedTuple, Optional
@@ -379,7 +380,7 @@ class OrbbecCamera:
     @staticmethod
     def _raw_frame(frame, image: np.ndarray, scale: Optional[float] = None) -> RawFrame:
         micros = frame.get_timestamp_us()
-        has_timestamp = isinstance(micros, int) and micros > 0
+        has_timestamp = type(micros) in (int, float) and math.isfinite(micros) and micros > 0
         return RawFrame(image, frame.get_index(), scale, micros / 1000 if has_timestamp else None,
                         "orbbec_device" if has_timestamp else None)
 

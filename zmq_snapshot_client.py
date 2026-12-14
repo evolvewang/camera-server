@@ -205,6 +205,7 @@ def main(
         if save_dir is not None:
             save_dir.mkdir(parents=True, exist_ok=True)
             capture_time = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            files = {}
         for stream_type, (metadata, frame) in snapshots.items():
             logger.info(
                 "snapshot stream=%s frame_id=%s timestamp=%.6f shape=%s",
@@ -221,8 +222,11 @@ def main(
                     f"{device_sn}_{stream_type}_{metadata['frame_id']}_"
                     f"{capture_time}{suffix}"
                 )
-                if not cv2.imwrite(str(output), frame):
+                success, encoded = cv2.imencode(suffix, frame)
+                if not success:
                     raise RuntimeError(f"保存图像失败: {output}")
+                encoded.tofile(output)
+                files[stream_type] = output.name
                 logger.info("Saved snapshot: %s", output)
             if show:
                 if stream_type == "depth":
@@ -232,9 +236,15 @@ def main(
                 else:
                     preview = frame
                 cv2.imshow(f"{device_sn}/{stream_type}", preview)
+        if save_dir is not None:
+            manifest = {"device_sn": device_sn, "pairing": "independent", "files": files,
+                        "source_frames": {name: meta for name, (meta, _) in snapshots.items()}}
+            (save_dir / f"{device_sn}_{capture_time}.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
+            )
         if show:
             cv2.waitKey(0)
-    except (SnapshotRemoteError, TimeoutError, ValueError, RuntimeError) as exc:
+    except (SnapshotRemoteError, OSError, ValueError, RuntimeError, cv2.error) as exc:
         logger.error("拍照失败: %s", exc)
         return 1
     finally:

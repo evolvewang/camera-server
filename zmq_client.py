@@ -92,23 +92,23 @@ class ZmqVideoSubscriber:
                 if remaining_ms <= 0 or not self.socket.poll(remaining_ms, zmq.POLLIN):
                     raise TimeoutError(f"等待相机 {self.device_sn} 的 {self.streams} 帧超时: {self.endpoint}")
             parts = self.socket.recv_multipart()
+            # SUBSCRIBE matches a byte prefix, e.g. SN1 also receives SN10.
+            if parts[0] != self.device_sn.encode("utf-8"):
+                continue
             if len(parts) != 3:
                 raise ValueError(f"无效视频消息：期望 3 段，实际 {len(parts)} 段")
-            topic, metadata_bytes, image_bytes = parts
+            _, metadata_bytes, image_bytes = parts
             try:
-                topic_text = topic.decode("utf-8")
                 metadata = json.loads(metadata_bytes.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError("视频消息的 topic 或 metadata 不是有效 UTF-8/JSON") from exc
+                raise ValueError("视频消息的 metadata 不是有效 UTF-8/JSON") from exc
 
-            if topic_text != self.device_sn:
-                raise ValueError(f"收到非目标相机 topic: {topic_text}")
             if not isinstance(metadata, dict) or metadata.get("stream_type") not in ("color", "depth"):
                 raise ValueError("视频 metadata 缺少有效的 stream_type")
             stream_type = metadata["stream_type"]
             if stream_type not in self.streams:
                 continue
-            frame = decode_frame(metadata, image_bytes, topic_text)
+            frame = decode_frame(metadata, image_bytes, self.device_sn)
             self.stream_shapes[stream_type] = frame.shape
             return metadata, frame
 
