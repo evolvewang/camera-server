@@ -14,6 +14,22 @@ Camera Server 为同一台 Windows 主机、同一会话中的可信客户端提
 
 ZeroMQ 只传递元数据。相机输出的 MJPG 在服务端解码一次，取图过程无需再次编码或读写图片文件。服务和客户端需使用匹配的协议版本。
 
+## ZeroMQ 接口
+
+控制端口提供 5 个操作。客户端使用 REQ 套接字，每次发送一个 JSON 对象，收到响应后再发送下一条。请求包含 `rpc_version`（当前为 `2`）、唯一的 `request_id`、操作名 `op` 和参数对象 `params`。响应回显版本和请求 ID，成功时包含 `result`，失败时包含 `error.code` 和 `error.message`。
+
+| `op` 与接口测试 | 必填 `params` | 结果 |
+| --- | --- | --- |
+| [`list_devices`](tests/check_list_devices.py) | `{}` | 已配置和已发现的设备、状态、驱动枚举错误及通知端口 |
+| [`get_device_info`](tests/check_get_device_info.py) | `device_sn` | 设备型号、支持和启用的流、实际采集规格、对齐目标及通知端口 |
+| [`get_status`](tests/check_get_status.py) | `device_sn` | 连接状态、各路帧号与帧龄、未释放的读取权数、丢弃计数和最近错误 |
+| [`capture`](tests/check_capture.py) | `device_sn`、`streams` | 帧描述符、共享内存映射名、读取凭证 `lease_id` 及到期时间 |
+| [`release`](tests/check_release.py) | `device_sn`、`lease_id` | 释放该次取图的读取权，成功返回 `{}` |
+
+`capture` 的 `streams` 可以是 `["color"]`、`["depth"]` 或 `["color", "depth"]`。双流默认要求同组，原始 RPC 需显式指定 `require_color_alignment: true` 才要求深度对齐到彩色。`sample` 可选 `latest` 或 `next`，`timeout_ms` 限定等待时间，`max_skew_ms` 限制同组成员的设备时间差。
+
+订阅客户端通过 SUB 套接字按 SN 接收[新帧通知](tests/check_notification.py)，再通过控制端口调用 `capture` 和 `release`。接口测试直接使用 [pyzmq 收发 JSON](tests/_support.py)。[CameraClient](camera_client.py) 为业务代码封装了这些步骤。
+
 ## 拍照
 
 ```python

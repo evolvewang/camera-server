@@ -95,4 +95,6 @@ if __name__ == "__main__":
     samples = 80
     seconds = 12
     with CameraClient(control_port=control_port) as client:
-        measure(client, support.select_sn(client, device_sn), samples, seconds)
+        if not device_sn:
+            device_sn = support.only_ready([d.device_sn for d in client.list_devices() if d.state == "ready"])
+        measure(client, device_sn, samples, seconds)
