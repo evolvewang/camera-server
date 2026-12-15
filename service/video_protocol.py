@@ -1,6 +1,4 @@
-"""Wire-format identifiers shared by streaming and snapshot endpoints."""
+"""Local control and publication contracts. No image payload on either socket."""
 
-PROTOCOL_VERSION = 2
-SNAPSHOT_PROTOCOL_VERSION = 1
-JPEG_ENCODING = "jpeg"
-DEPTH_ENCODING = "png16"
+RPC_VERSION = 2
+PROTOCOL_VERSION = 3

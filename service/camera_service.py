@@ -75,6 +75,8 @@ def _stream_options(settings: dict, name: str, sn: str) -> dict:
 def _normalize_streams(spec: dict) -> dict:
     """Convert deployment YAML into the stream list and profiles used by drivers."""
     sn = spec["device_sn"]
+    if not isinstance(spec.get("driver"), str) or not spec["driver"]:
+        raise ValueError(f"{sn}: driver must be a nonempty string")
     streams = spec.get("streams")
     if not isinstance(streams, (dict, list)) or not streams:
         raise ValueError(f"{sn}: streams must contain color or depth")
@@ -102,8 +104,6 @@ def _normalize_streams(spec: dict) -> dict:
         raise ValueError(f"{sn}: unsupported depth align_mode {align_mode!r}")
     if align_mode != "DISABLE" and len(names) != 2:
         raise ValueError(f"{sn}: {align_mode} requires both color and depth")
-    if spec["driver"] == "hik2d" and names != ["color"]:
-        raise ValueError("Hik 2D supports color only")
     return {**spec, **profiles, "streams": names, "align_mode": align_mode}
 
 
@@ -140,10 +140,12 @@ def camera_specs(config: dict) -> list[dict]:
 
 
 class CameraService:
-    def __init__(self, specs: list[dict], drivers: dict[str, CameraDriver], max_age_ms: int):
+    def __init__(self, specs: list[dict], drivers: dict[str, CameraDriver], max_age_ms: int,
+                 *, slots: int, lease_timeout_ms: int):
         if type(max_age_ms) is not int or max_age_ms <= 0:
             raise ValueError("snapshot_max_frame_age_ms must be positive")
-        self.sessions = {s["device_sn"]: CameraSession(s, max_age_ms) for s in specs}
+        self.sessions = {s["device_sn"]: CameraSession(s, max_age_ms, slots, lease_timeout_ms)
+                         for s in specs}
         self.drivers = drivers
         self._registry = {driver: {} for driver in drivers}
         self._lock = threading.RLock()

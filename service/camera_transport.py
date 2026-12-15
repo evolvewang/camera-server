@@ -1,251 +1,189 @@
-"""ZeroMQ endpoints for camera discovery, capture and streaming."""
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+"""One local ZeroMQ event loop for metadata, frame leases and update notifications."""
 import json
+import math
+import socket
 import threading
+import time
 
 import zmq
 
 from camera.models import CameraError
 from core.logger import get_logger
 from service.camera_service import CameraService
-from service.frame_codec import encode_frame
-from service.video_protocol import SNAPSHOT_PROTOCOL_VERSION
+from service.video_protocol import PROTOCOL_VERSION, RPC_VERSION
 
 logger = get_logger(__name__)
-RPC_VERSION = 1
-LEGACY_ERRORS = {
-    "NOT_CONFIGURED": "DEVICE_MISMATCH", "DEVICE_NOT_FOUND": "DEVICE_MISMATCH",
-    "STREAM_DISABLED": "STREAM_UNAVAILABLE", "STREAM_UNSUPPORTED": "STREAM_UNAVAILABLE",
-    "DEVICE_OFFLINE": "NO_FRAME", "FRAME_STALE": "NO_FRAME",
-}
-
-
-def json_bytes(value: dict) -> bytes:
-    return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
-
-
-def envelope(legacy, rid, result=None, error=None):
-    if legacy:
-        base = {"protocol_version": SNAPSHOT_PROTOCOL_VERSION}
-    else:
-        base = {"rpc_version": RPC_VERSION, "request_id": rid}
-    if error:
-        code = LEGACY_ERRORS.get(error.code, error.code) if legacy else error.code
-        return {**base, "status": "error", "error": {"code": code, "message": str(error)}}
-    return {**base, "status": "ok", **(result if legacy else {"result": result})}
 
 
 class CameraTransport:
-    """Own sockets on their worker threads; never wait for a camera on the RPC loop."""
+    """Pixels never enter a socket. Camera workers wake the poller after publication."""
 
-    def __init__(self, service: CameraService, settings: dict, quality: int, context=None):
-        if type(quality) is not int or not 1 <= quality <= 100:
-            raise ValueError("jpeg_quality must be 1..100")
+    def __init__(self, service: CameraService, settings: dict):
+        for key in ("control_endpoint", "publisher_endpoint"):
+            address, _, port = settings[key].rpartition(":")
+            if address != "tcp://127.0.0.1" or not (port == "*" or port.isdecimal() and 0 < int(port) <= 65535):
+                raise ValueError(f"{key} must bind to 127.0.0.1")
         if type(settings["send_hwm"]) is not int or settings["send_hwm"] <= 0:
             raise ValueError("send_hwm must be positive")
         self.service = service
-        self.settings = {"control_endpoint": "tcp://0.0.0.0:5560", **settings}
-        self.quality = quality
-        self.context = context
-        self._owns_context = context is None
-        self._stop = threading.Event()
-        self._threads = []
-        self.error = None
-        self.video_port = None
+        self.settings = settings
         self.bound_endpoints = {}
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._thread = None
+        self.error = None
 
     def start(self) -> None:
-        if self._threads:
+        if self._thread is not None:
             return
         self.error = None
         self._stop.clear()
-        self.bound_endpoints.clear()
-        if self.context is None:
-            self.context = zmq.Context()
-        try:
-            for target in (self._publish, self._requests):
-                ready = threading.Event()
-                worker = threading.Thread(target=self._worker, args=(target, ready), daemon=True)
-                self._threads.append(worker)
-                worker.start()
-                if not ready.wait(5):
-                    raise TimeoutError("ZMQ endpoint did not start")
-                if self.error is not None:
-                    raise RuntimeError("ZMQ endpoint failed to start") from self.error
-        except BaseException:
+        self._ready.clear()
+        self._read, self._write = socket.socketpair()
+        for sock in (self._read, self._write):
+            sock.setblocking(False)
+            if sock.family == socket.AF_INET:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for session in self.service.sessions.values():
+            with session.lock:
+                session.on_change = self._wake
+        self._thread = threading.Thread(target=self._worker, name="CameraTransport", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(5) or self.error is not None:
             self.stop()
-            raise
+            raise RuntimeError("Camera transport failed to bind") from self.error
 
-    def _worker(self, target, ready):
+    def _wake(self):
         try:
-            target(ready)
-        except Exception as exc:
-            self.error = exc
-            self._stop.set()
-            logger.exception("Camera transport stopped")
-        finally:
-            ready.set()
+            self._write.send(b"x")
+        except BlockingIOError:
+            pass  # A pending wakeup already covers the newest frame.
 
     def stop(self) -> None:
+        if self._thread is None:
+            return
         self._stop.set()
-        for worker in self._threads:
-            worker.join(5)
-        self._threads = [worker for worker in self._threads if worker.is_alive()]
-        if self._threads:
+        self._wake()
+        self._thread.join(5)
+        if self._thread.is_alive():
             raise RuntimeError("Camera transport did not stop")
-        if self._owns_context and self.context is not None:
-            self.context.term()
-            self.context = None
+        for session in self.service.sessions.values():
+            with session.lock:
+                session.on_change = None
+        self._read.close()
+        self._write.close()
+        self._thread = None
 
-    def _publish(self, ready):
-        previous = {}
-        with self.context.socket(zmq.PUB) as pub:
-            pub.setsockopt(zmq.LINGER, 0)
-            pub.setsockopt(zmq.SNDHWM, self.settings["send_hwm"])
-            pub.bind(self.settings["publisher_endpoint"])
-            endpoint = pub.getsockopt_string(zmq.LAST_ENDPOINT)
-            self.bound_endpoints["publisher_endpoint"] = endpoint
-            if endpoint.startswith("tcp://"):
-                self.video_port = int(endpoint.rsplit(":", 1)[1])
-            ready.set()
-            while not self._stop.is_set():
-                sent = False
-                for sn, session in self.service.sessions.items():
-                    for name in session.stream_types:
-                        generation = session.generation
-                        packet = session.get_frame_packet(name)
-                        if packet is None or previous.get((sn, name)) == packet.frame_id:
-                            continue
-                        previous[sn, name] = packet.frame_id
-                        try:
-                            meta, data = encode_frame(sn, name, packet, self.quality)
-                        except ValueError as exc:
-                            logger.warning("Cannot encode %s/%s: %s", sn, name, exc)
-                            continue
-                        if session.generation == generation and session.get_frame_packet(name) is not None:
-                            pub.send_multipart([sn.encode(), json_bytes(meta), data])
-                            sent = True
-                if not sent:
-                    self._stop.wait(0.005)
-
-    def _requests(self, ready):
-        pending = {}
-        counts = Counter()
-        workers = max(2, min(32, 2 * len(self.service.sessions)))
-        with (ThreadPoolExecutor(max_workers=workers) as pool,
-              self.context.socket(zmq.ROUTER) as control, self.context.socket(zmq.ROUTER) as legacy):
-            poller = zmq.Poller()
-            for sock, key in ((control, "control_endpoint"), (legacy, "snapshot_endpoint")):
-                sock.setsockopt(zmq.LINGER, 0)
-                sock.bind(self.settings[key])
-                self.bound_endpoints[key] = sock.getsockopt_string(zmq.LAST_ENDPOINT)
-                poller.register(sock, zmq.POLLIN)
-            ready.set()
-            try:
-                while not self._stop.is_set():
-                    for sock, _ in poller.poll(10):
-                        parts = sock.recv_multipart()
-                        if len(parts) < 2 or parts[1] != b"":
-                            continue
-                        route = parts[:2]
-                        old = sock is legacy
-                        rid = None
-                        try:
-                            if len(parts) != 3:
-                                raise CameraError("INVALID_REQUEST", "Expected one JSON part")
-                            req = json.loads(parts[2].decode("utf-8"))
-                            if not isinstance(req, dict):
-                                raise CameraError("INVALID_REQUEST", "Expected JSON object")
-                            rid = req.get("request_id") if isinstance(req.get("request_id"), str) else None
-                            op, params = self._parse(req, old)
-                            if op in ("capture", "get_rgbd_frame"):
-                                session = self.service.session(params["device_sn"])
-                                args = {k: v for k, v in params.items() if k != "device_sn"}
-                                aligned_rgbd = op == "get_rgbd_frame"
-                                if aligned_rgbd:
-                                    if args.keys() - {"sample", "max_skew_ms", "timeout_ms"}:
-                                        raise CameraError("INVALID_REQUEST", "Unexpected get_rgbd_frame parameter")
-                                    args.update(streams=("color", "depth"), pairing="frameset")
-                                capture = session.begin(**args, require_color_alignment=aligned_rgbd)
-                                sn = session.device_sn
-                                if counts[sn] >= 2 or len(pending) >= workers:
-                                    raise CameraError("BUSY", "Capture slots in use")
-                                future = pool.submit(self._encode_capture, session, capture)
-                                pending[future] = (sock, route, old, rid, session, capture.generation)
-                                counts[sn] += 1
-                            else:
-                                result = self._query(op, params)
-                                self._reply(sock, route, [json_bytes(envelope(old, rid, result))])
-                        except (UnicodeError, ValueError, KeyError, TypeError, RecursionError) as exc:
-                            self._fail(sock, route, old, rid, CameraError("INVALID_REQUEST", str(exc)))
-                        except CameraError as exc:
-                            self._fail(sock, route, old, rid, exc)
-                    for future in list(pending):
-                        if not future.done():
-                            continue
-                        sock, route, old, rid, session, generation = pending.pop(future)
-                        counts[session.device_sn] -= 1
-                        try:
-                            result, images = future.result()
-                            if session.generation != generation:
-                                raise CameraError("DEVICE_OFFLINE", "Connection changed")
-                            if old:
-                                result = {"device_sn": session.device_sn, "frames": result["frames"]}
-                            self._reply(sock, route, [json_bytes(envelope(old, rid, result)), *images])
-                        except CameraError as exc:
-                            self._fail(sock, route, old, rid, exc)
-                        except Exception as exc:
-                            logger.exception("Capture failed for %s", session.device_sn)
-                            self._fail(sock, route, old, rid, CameraError("INTERNAL_ERROR", str(exc)))
-            finally:
-                self._stop.set()
-                for session in self.service.sessions.values():
-                    with session.condition:
-                        session.condition.notify_all()
-                for future in pending:
-                    future.cancel()
-
-    @staticmethod
-    def _parse(req, old):
-        if old:
-            if type(req.get("protocol_version")) is not int or req["protocol_version"] != SNAPSHOT_PROTOCOL_VERSION:
-                raise CameraError("INVALID_REQUEST", "Invalid snapshot version")
-            return "capture", {"device_sn": req.get("device_sn"), "streams": req.get("stream_types"),
-                               "pairing": "independent"}
-        if (type(req.get("rpc_version")) is not int or req["rpc_version"] != RPC_VERSION
-                or not isinstance(req.get("request_id"), str) or not req["request_id"]
-                or not isinstance(req.get("params"), dict) or not isinstance(req.get("op"), str)):
-            raise CameraError("INVALID_REQUEST", "Invalid RPC envelope")
-        return req["op"], req["params"]
-
-    def _query(self, op, params):
-        if op == "list_devices" and not params:
-            result = self.service.list_devices()
-            return {**result, "video_port": self.video_port, "video_protocol_version": 2}
-        if op == "get_device_info":
-            return {**self.service.get_device_info(params["device_sn"]), "video_port": self.video_port,
-                    "video_protocol_version": 2}
-        if op == "get_status":
-            return self.service.get_status(params["device_sn"])
-        raise CameraError("INVALID_REQUEST", f"Unknown query or arguments: {op}")
-
-    def _encode_capture(self, session, request):
-        result, packets = session.capture(request, self._stop)
-        metadata = []
-        images = []
-        for name, packet in packets.items():
-            meta, data = encode_frame(session.device_sn, name, packet, self.quality)
-            metadata.append(meta)
-            images.append(data)
-        return {**result, "frames": metadata}, images
-
-    @staticmethod
-    def _reply(sock, route, parts):
+    def _worker(self):
         try:
-            sock.send_multipart([*route, *parts], flags=zmq.DONTWAIT)
-        except zmq.Again:
-            logger.warning("Dropping response to stalled client")
+            with (zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as control, ctx.socket(zmq.PUB) as pub):
+                pub.setsockopt(zmq.SNDHWM, self.settings["send_hwm"])
+                for sock, key in ((control, "control_endpoint"), (pub, "publisher_endpoint")):
+                    sock.setsockopt(zmq.LINGER, 0)
+                    sock.bind(self.settings[key])
+                    self.bound_endpoints[key] = sock.getsockopt_string(zmq.LAST_ENDPOINT)
+                self.video_port = int(self.bound_endpoints["publisher_endpoint"].rsplit(":", 1)[1])
+                self._serve(control, pub)
+        except Exception as exc:
+            self.error = exc
+            logger.exception("Camera transport stopped")
+        finally:
+            self._ready.set()
 
-    def _fail(self, sock, route, old, rid, error):
-        self._reply(sock, route, [json_bytes(envelope(old, rid, error=error))])
+    @staticmethod
+    def _reply(sock, route, rid, result=None, error=None):
+        msg = {"rpc_version": RPC_VERSION, "request_id": rid}
+        if error is not None:
+            msg.update(status="error", error={"code": error.code, "message": str(error)})
+        else:
+            msg.update(status="ok", result=result)
+        try:
+            sock.send_multipart([route, b"", json.dumps(msg, allow_nan=False).encode()], zmq.DONTWAIT)
+        except zmq.Again:
+            logger.warning("Stalled control client, dropping response")
+
+    def _serve(self, control, pub):
+        poller = zmq.Poller()
+        poller.register(control, zmq.POLLIN)
+        poller.register(self._read.fileno(), zmq.POLLIN)
+        pending = {}
+        previous = {}
+        self._ready.set()
+        while not self._stop.is_set():
+            wait = None
+            if pending:
+                deadline = min(req.deadline for _, _, req in pending.values())
+                wait = max(0, math.ceil((deadline - time.perf_counter()) * 1000))
+            events = dict(poller.poll(wait))
+            if self._stop.is_set():
+                break
+            if self._read.fileno() in events:
+                self._read.recv(65536)
+                for sn, session in self.service.sessions.items():
+                    head = session.notification()
+                    if head == previous.get(sn):
+                        continue
+                    previous[sn] = head
+                    if head["frames"]:
+                        notice = {"protocol_version": PROTOCOL_VERSION, **head}
+                        pub.send_multipart([sn.encode(), json.dumps(notice).encode()])
+            for route, (rid, session, req) in list(pending.items()):
+                try:
+                    result = session.try_capture(req)
+                    if result is None:
+                        continue
+                    self._reply(control, route, rid, result)
+                except CameraError as exc:
+                    self._reply(control, route, rid, error=exc)
+                del pending[route]
+            if control in events:
+                self._request(control, pending)
+        for route, (rid, _, _) in pending.items():
+            self._reply(control, route, rid, error=CameraError("SERVICE_STOPPED", "Camera service stopped"))
+
+    def _request(self, sock, pending):
+        parts = sock.recv_multipart()
+        if len(parts) < 2 or parts[1] != b"":
+            return
+        route, rid = parts[0], None
+        try:
+            if len(parts) != 3:
+                raise ValueError("Expected a single JSON request")
+            request = json.loads(parts[2])
+            if (not isinstance(request, dict) or type(request.get("rpc_version")) is not int
+                    or request["rpc_version"] != RPC_VERSION):
+                raise ValueError("Expected local camera RPC v2")
+            rid = request.get("request_id")
+            params = request.get("params")
+            if not isinstance(rid, str) or not rid or not isinstance(params, dict):
+                rid = None
+                raise ValueError("Invalid request ID or parameters")
+            op = request["op"]
+            if op == "capture":
+                session = self.service.session(params.pop("device_sn"))
+                req = session.begin(**params)
+                if req.next_frame:
+                    if route in pending or len(pending) >= 128:
+                        raise CameraError("BUSY", "Too many pending captures")
+                    pending[route] = (rid, session, req)
+                    return
+                result = session.try_capture(req)
+            elif op == "release":
+                token = params["lease_id"]
+                if not isinstance(token, str):
+                    raise ValueError("Invalid lease")
+                self.service.session(params["device_sn"]).release(token)
+                result = {}
+            elif op == "get_status":
+                result = self.service.get_status(params["device_sn"])
+            elif op in ("list_devices", "get_device_info"):
+                result = (self.service.list_devices() if op == "list_devices"
+                          else self.service.get_device_info(params["device_sn"]))
+                result.update(video_port=self.video_port, video_protocol_version=PROTOCOL_VERSION)
+            else:
+                raise ValueError("Unknown operation")
+            self._reply(sock, route, rid, result)
+        except CameraError as exc:
+            self._reply(sock, route, rid, error=exc)
+        except (TypeError, ValueError, KeyError, RecursionError, OverflowError) as exc:
+            self._reply(sock, route, rid, error=CameraError("INVALID_REQUEST", str(exc)))

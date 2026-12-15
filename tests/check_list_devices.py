@@ -21,8 +21,7 @@ def test_list_devices(client: CameraClient) -> list[DeviceInfo]:
 
 
 if __name__ == "__main__":
-    host = "127.0.0.1"
     control_port = 5560
 
-    with CameraClient(host, control_port) as client:
+    with CameraClient(control_port=control_port) as client:
         test_list_devices(client)

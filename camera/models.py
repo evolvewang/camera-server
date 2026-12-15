@@ -1,4 +1,4 @@
-"""SDK-independent inputs to the camera service. Images handed off by drivers are owned."""
+"""SDK-independent inputs to the camera service. Image buffers remain valid through synchronous delivery."""
 from dataclasses import dataclass
 from threading import Event
 from typing import Callable, Protocol
@@ -21,24 +21,13 @@ class RawFrame:
     depth_scale: float | None = None
     device_ms: float | None = None
     clock: str | None = None
+    owner: object | None = None  # Retain borrowed SDK memory through emit().
 
 
 @dataclass(frozen=True)
 class Sample:
     frames: dict[str, RawFrame]
     grouped: bool = False
-
-
-@dataclass(frozen=True)
-class Packet:
-    frame_id: int
-    timestamp: float
-    frame: np.ndarray
-    depth_scale: float | None
-    received: float
-    source_seq: int
-    device_ms: float | None
-    clock: str | None
 
 
 class CaptureSource(Protocol):

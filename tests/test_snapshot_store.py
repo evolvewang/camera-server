@@ -1,7 +1,5 @@
-"""Round trips for disk and local process handoff, without camera hardware."""
-from concurrent.futures import ProcessPoolExecutor
+"""Round trips for client-side PNG export, without camera hardware."""
 import json
-import multiprocessing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,8 +8,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from camera_client import CaptureResult, Frame, RGBDFrame
-from snapshot_store import save_snapshot, share_snapshot
+from camera_client import CaptureResult, Frame
+from snapshot_store import save_snapshot
 
 
 class SnapshotStorageTests(unittest.TestCase):
@@ -23,8 +21,10 @@ class SnapshotStorageTests(unittest.TestCase):
         self.root = Path(temp.name) / "测试快照"
         self.rgb = np.full((2, 3, 3), (222, 33, 7), dtype=np.uint8)
         self.depth = np.array([[0, 1, 65535], [32768, 512, 12]], dtype=np.uint16)
-        self.shot = RGBDFrame("TEST", 3, 12, 1.5, "sensor", self.rgb, self.depth, 0.25,
-                              {"color": {"frame_id": 27}, "depth": {"frame_id": 28}})
+        self.shot = CaptureResult("TEST", 3, "frameset", 12, 1.5, "sensor", "color", {
+            "color": Frame(self.rgb[:, :, ::-1], {"frame_id": 27}),
+            "depth": Frame(self.depth, {"frame_id": 28, "depth_scale": 0.25}),
+        })
 
     def test_rgbd_disk_round_trip_and_distinct_directories(self):
         path = save_snapshot(self.shot, self.root)
@@ -47,27 +47,12 @@ class SnapshotStorageTests(unittest.TestCase):
             self.assertEqual({p.name for p in path.iterdir()}, {"metadata.json", f"{name}.png"})
             decoded = cv2.imdecode(np.fromfile(path / f"{name}.png", dtype=np.uint8), cv2.IMREAD_UNCHANGED)
             np.testing.assert_array_equal(decoded, image)
-            with share_snapshot(shot) as ref:
-                self.assertEqual(ref.metadata["depth_scale"], frame.depth_scale)
-                np.testing.assert_array_equal(ref.read()[name], image)
 
     def test_failed_write_leaves_no_partial_photo(self):
         with patch("snapshot_store.cv2.imencode", side_effect=[(True, self.rgb), (False, None)]):
             with self.assertRaises(OSError):
                 save_snapshot(self.shot, self.root)
         self.assertEqual(list(self.root.iterdir()), [])
-
-    def test_named_memory_across_processes_and_cleanup(self):
-        with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as consumer:
-            with share_snapshot(self.shot) as ref:
-                self.assertEqual(ref.metadata["color_order"], "RGB")
-                self.assertEqual(ref.metadata["depth_scale"], 0.25)
-                self.rgb.fill(0)
-                images = consumer.submit(ref.read).result(timeout=15)
-            with self.assertRaises(FileNotFoundError):
-                ref.read()
-        np.testing.assert_array_equal(images["color"][0, 0], [222, 33, 7])
-        np.testing.assert_array_equal(images["depth"], self.depth)
 
 
 if __name__ == "__main__":

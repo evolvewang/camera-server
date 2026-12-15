@@ -16,10 +16,9 @@ def test_device_status(client: CameraClient, sn: str) -> dict:
 
 
 if __name__ == "__main__":
-    host = "127.0.0.1"
     control_port = 5560
     device_sn = ""  # 多台设备时填写目标 SN
 
-    with CameraClient(host, control_port) as client:
+    with CameraClient(control_port=control_port) as client:
         sn = support.select_sn(client, device_sn)
         test_device_status(client, sn)

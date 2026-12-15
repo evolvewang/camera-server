@@ -117,16 +117,14 @@ cameras:
         # exposure: null          # null 或 1～199000 µs。10000 表示 10 ms。
         # gain: null              # null 或 16～248，深度增益。官方规格中 16 对应 1 倍增益。
 
-encoding:
-  # 所有相机的 PUB 和拍照响应共用此 JPEG 编码质量。
-  jpeg_quality: 85
+shared_memory:
+  # 每路三个槽，按实际输出尺寸分配。读取期限超时后退役旧映射，避免覆盖慢客户端仍在用的图像。
+  slots: 3
+  lease_timeout_ms: 10000
 
 zmq:
-  control_endpoint: "tcp://0.0.0.0:5560"
-  # 服务端监听地址。0.0.0.0 表示允许其他主机连接。
-  publisher_endpoint: "tcp://0.0.0.0:5558"
+  # 仅本机，控制请求和新帧通知。图像数据只走共享内存。
+  control_endpoint: "tcp://127.0.0.1:5560"
+  publisher_endpoint: "tcp://127.0.0.1:5558"
   send_hwm: 2
-  # 请求/响应式拍照接口，与 PUB 端点分开。
-  snapshot_endpoint: "tcp://0.0.0.0:5559"
-  # 帧超过此时间未更新时返回 NO_FRAME，避免相机断线后返回旧图。
   snapshot_max_frame_age_ms: 2000

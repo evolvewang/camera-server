@@ -1,5 +1,4 @@
-"""Orbbec stream recovery and exact serial selection without USB access."""
-import json
+"""Orbbec stream recovery without USB access."""
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -8,8 +7,6 @@ import numpy as np
 
 from camera.models import RawFrame, Sample
 from camera.orbbec_driver import OrbbecSource
-from service.frame_codec import encode_frame
-from zmq_client import ZmqVideoSubscriber
 
 
 class CaptureRecoveryTests(unittest.TestCase):
@@ -40,18 +37,6 @@ class CaptureRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid shape"):
             self.source.run(threading.Event(), Mock(), Mock())
         self.camera.pipeline.stop.assert_called_once()
-
-    def test_subscriber_skips_nonmatching_serial_with_same_prefix(self):
-        context = Mock()
-        packet = Mock(frame=np.ones((4, 4), np.uint16), frame_id=1, timestamp=1.0, depth_scale=0.5)
-        meta, data = encode_frame("SN1", "depth", packet, 85)
-        context.socket.return_value.recv_multipart.side_effect = [
-            [b"SN10", b"{}", b""], [b"SN1", json.dumps(meta).encode(), data],
-        ]
-        with ZmqVideoSubscriber("SN1", "inproc://test", 1000, 2, context) as sub:
-            result, image = sub.receive()
-        self.assertEqual(result["device_sn"], "SN1")
-        np.testing.assert_array_equal(image, packet.frame)
 
 
 if __name__ == "__main__":

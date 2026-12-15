@@ -24,22 +24,22 @@ def test_subscription(client: CameraClient, sn: str, streams: tuple[str, ...],
             try:
                 if remaining_ms <= 0:
                     raise TimeoutError
-                frame = subscription.receive(remaining_ms)
+                shot = subscription.receive(remaining_ms)
             except TimeoutError as exc:
                 raise TimeoutError(f"订阅超时，已收到 {counts}，每路目标 {frames_per_stream} 帧") from exc
-            counts[frame.stream_type] += 1
+            for name in shot.frames:
+                counts[name] += 1
     support.logger.info("订阅通过 SN=%s 各路帧数=%s", sn, counts)
 
 
 if __name__ == "__main__":
-    host = "127.0.0.1"
     control_port = 5560
     device_sn = ""  # 多台设备时填写目标 SN
     streams = None  # 默认订阅全部启用流，可改为 ("color",) 或 ("depth",)
     frames_per_stream = 3
     timeout_ms = 5000
 
-    with CameraClient(host, control_port) as client:
+    with CameraClient(control_port=control_port) as client:
         sn = support.select_sn(client, device_sn)
         if streams is None:
             streams = client.get_device_info(sn).enabled_streams

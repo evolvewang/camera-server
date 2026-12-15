@@ -48,6 +48,8 @@ class StreamConfigTests(unittest.TestCase):
         dual = {"color": self.color, "depth": self.depth}
         cases = [
             ({}, {}),
+            (dual, {"driver": ""}),
+            (dual, {"driver": None}),
             ({"infrared": self.depth}, {}),
             ({"depth": None}, {}),
             ({"depth": {**self.depth, "align_mode": "SW_D2C"}}, {}),

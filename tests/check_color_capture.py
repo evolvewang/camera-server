@@ -15,12 +15,11 @@ def test_color_capture(client: CameraClient, sn: str, sample: str, timeout_ms: i
 
 
 if __name__ == "__main__":
-    host = "127.0.0.1"
     control_port = 5560
     device_sn = ""  # 多台设备时填写目标 SN
     sample = "next"
     timeout_ms = 3000
 
-    with CameraClient(host, control_port) as client:
+    with CameraClient(control_port=control_port) as client:
         sn = support.select_sn(client, device_sn)
         test_color_capture(client, sn, sample, timeout_ms)

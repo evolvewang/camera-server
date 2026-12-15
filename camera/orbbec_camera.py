@@ -1,9 +1,7 @@
 """Orbbec color/depth acquisition; SDK objects stay in this adapter."""
 
 import math
-import threading
-import time
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -17,13 +15,6 @@ logger = get_logger(__name__)
 
 # Color exposure duration represented by one SDK property unit, keyed by USB product ID.
 _COLOR_EXPOSURE_UNIT_US = {0x0670: 1, 0x0807: 100}  # Gemini 2, Gemini 336L
-
-
-class FramePacket(NamedTuple):
-    frame_id: int
-    timestamp: float
-    frame: np.ndarray
-    depth_scale: Optional[float] = None
 
 
 def discover_device_serial_numbers() -> list[str]:
@@ -64,15 +55,6 @@ class OrbbecCamera:
         self.config = None
         self._align_filter = None
         self.active_profiles = {}
-        self._running = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._pipeline_started = False
-        self._frame_lock = threading.Lock()
-        self._packets: dict[str, Optional[FramePacket]] = {
-            name: None for name in self.stream_types
-        }
-        self._frame_ids = {name: 0 for name in self.stream_types}
-        self._capture_error: Optional[BaseException] = None
         self._init_camera()
 
     def _init_camera(self) -> None:
@@ -300,57 +282,6 @@ class OrbbecCamera:
         )
         self._set_int_property("OB_PROP_DEPTH_GAIN_INT", options.get("gain"))
 
-    def start(self) -> None:
-        if self._running.is_set():
-            return
-        self.pipeline.start(self.config)
-        self._pipeline_started = True
-        self._capture_error = None
-        self._running.set()
-        self._thread = threading.Thread(
-            target=self._capture_loop,
-            name=f"OrbbecCamera-{self.device_sn}",
-            daemon=True,
-        )
-        self._thread.start()
-        logger.info("Orbbec camera started: serial=%s", self.device_sn)
-
-    def stop(self) -> None:
-        self._running.clear()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            if self._thread.is_alive():
-                logger.warning(
-                    "Capture worker did not stop within 2 seconds: serial=%s",
-                    self.device_sn,
-                )
-            self._thread = None
-        if self._pipeline_started:
-            try:
-                self.pipeline.stop()
-            finally:
-                self._pipeline_started = False
-        with self._frame_lock:
-            self._packets = {name: None for name in self.stream_types}
-        logger.info("Orbbec camera stopped: serial=%s", self.device_sn)
-
-    def _capture_loop(self) -> None:
-        while self._running.is_set():
-            try:
-                sample = self.read_sample(1000)
-                if sample is None:
-                    continue
-                timestamp = time.time()
-                for name, raw in sample.frames.items():
-                    self._save_packet(name, timestamp, raw.image, raw.depth_scale)
-            except Exception as exc:
-                if self._running.is_set():
-                    self._capture_error = exc
-                    logger.exception(
-                        "Orbbec capture failed; retrying: serial=%s", self.device_sn
-                    )
-                    time.sleep(0.1)
-
     def read_sample(self, timeout_ms: int) -> Optional[Sample]:
         """Read one SDK delivery, retaining original member identity across alignment."""
         frames = self.pipeline.wait_for_frames(timeout_ms)
@@ -373,58 +304,16 @@ class OrbbecCamera:
                         raise RuntimeError(f"SW_D2C 输出尺寸异常: depth={depth_shape}, color={color_shape}")
             if output is not None:
                 members["depth"] = self._raw_frame(
-                    depth, self._depth_frame_to_uint16(output), output.get_depth_scale()
+                    depth, self._depth_frame_to_uint16(output), output.get_depth_scale(), owner=output
                 )
         return Sample(members, grouped=len(members) == 2) if members else None
 
     @staticmethod
-    def _raw_frame(frame, image: np.ndarray, scale: Optional[float] = None) -> RawFrame:
+    def _raw_frame(frame, image: np.ndarray, scale: Optional[float] = None, *, owner=None) -> RawFrame:
         micros = frame.get_timestamp_us()
         has_timestamp = type(micros) in (int, float) and math.isfinite(micros) and micros > 0
         return RawFrame(image, frame.get_index(), scale, micros / 1000 if has_timestamp else None,
-                        "orbbec_device" if has_timestamp else None)
-
-    def _save_packet(
-        self,
-        stream_type: str,
-        timestamp: float,
-        frame: np.ndarray,
-        depth_scale: Optional[float] = None,
-    ) -> None:
-        with self._frame_lock:
-            self._frame_ids[stream_type] += 1
-            self._packets[stream_type] = FramePacket(
-                self._frame_ids[stream_type], timestamp, frame, depth_scale
-            )
-            self._capture_error = None
-
-    def get_frame(self) -> Optional[np.ndarray]:
-        packet = self.get_frame_packet("color")
-        return None if packet is None else packet.frame
-
-    def get_frame_packet(
-        self, stream_type: str = "color"
-    ) -> Optional[FramePacket]:
-        with self._frame_lock:
-            return self._packets.get(stream_type)
-
-    @property
-    def frame_id(self) -> int:
-        with self._frame_lock:
-            return self._frame_ids.get("color", 0)
-
-    @property
-    def timestamp(self) -> Optional[float]:
-        packet = self.get_frame_packet("color")
-        return None if packet is None else packet.timestamp
-
-    @property
-    def is_running(self) -> bool:
-        return self._running.is_set()
-
-    @property
-    def capture_error(self) -> Optional[BaseException]:
-        return self._capture_error
+                        "orbbec_device" if has_timestamp else None, frame if owner is None else owner)
 
     @staticmethod
     def _color_frame_to_bgr(frame) -> np.ndarray:
@@ -442,7 +331,7 @@ class OrbbecCamera:
                 data.reshape((height, width, 3)), cv2.COLOR_RGB2BGR
             )
         if fmt == ob.OBFormat.BGR:
-            return data.reshape((height, width, 3)).copy()
+            return data.reshape((height, width, 3))
         if fmt == ob.OBFormat.YUYV:
             return cv2.cvtColor(
                 data.reshape((height, width, 2)), cv2.COLOR_YUV2BGR_YUY2
@@ -455,4 +344,4 @@ class OrbbecCamera:
             raise RuntimeError(f"暂不支持的深度图格式: {frame.get_format()}")
         return np.frombuffer(
             frame.get_data(), dtype=np.uint16
-        ).reshape((frame.get_height(), frame.get_width())).copy()
+        ).reshape((frame.get_height(), frame.get_width()))

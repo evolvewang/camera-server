@@ -27,10 +27,9 @@ class ZmqVideoServer:
             specs = camera_specs(app_config)
             drivers = {name: load_driver(name) for name in dict.fromkeys(s["driver"] for s in specs)}
             settings = app_config["zmq"]
-            quality = (app_config["encoding"]["jpeg_quality"] if "cameras" in app_config
-                       else app_config["stream"]["jpeg_quality"])
-            self.service = CameraService(specs, drivers, settings["snapshot_max_frame_age_ms"])
-            self.transport = CameraTransport(self.service, settings, quality)
+            self.service = CameraService(specs, drivers, settings["snapshot_max_frame_age_ms"],
+                                         **app_config["shared_memory"])
+            self.transport = CameraTransport(self.service, settings)
             # Reserve all ports before opening or configuring cameras.
             self.transport.start()
             self.service.start()
